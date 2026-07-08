@@ -93,6 +93,85 @@ def _cmd_export_csv(args: argparse.Namespace) -> None:
     print(f"EXPORTED: rows={len(rows)} file={output_path}")
 
 
+def _cmd_export_plan_json(args: argparse.Namespace) -> None:
+    db = PlanGeneratorDB(get_db_uri())
+    try:
+        if args.instance_id is None:
+            instance_rows = db.fetchall(
+                f"""
+                SELECT id, athlete_label, race_distance_km,
+                       available_weeks, target_weekly_hours, created_at
+                FROM {args.schema}.plan_instances
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            )
+        else:
+            instance_rows = db.fetchall(
+                f"""
+                SELECT id, athlete_label, race_distance_km,
+                       available_weeks, target_weekly_hours, created_at
+                FROM {args.schema}.plan_instances
+                WHERE id = %s
+                LIMIT 1
+                """,
+                (args.instance_id,),
+            )
+
+        if not instance_rows:
+            wanted = f"id={args.instance_id}" if args.instance_id is not None else "latest"
+            print(f"EXPORT FAILED: no plan instance found for {wanted}")
+            return
+
+        inst = instance_rows[0]
+        workout_rows = db.fetchall(
+            f"""
+            SELECT w.week_number, w.day_name, w.workout_uid, w.notes,
+                   l.workout_name, l.workout_type, l.duration_minutes, l.intensity
+            FROM {args.schema}.plan_instance_workouts w
+            LEFT JOIN {args.schema}.workout_library l ON l.workout_uid = w.workout_uid
+            WHERE w.plan_instance_id = %s
+            ORDER BY w.week_number, w.day_name
+            """,
+            (inst[0],),
+        )
+    finally:
+        db.close()
+
+    payload = {
+        "plan_instance_id": inst[0],
+        "athlete_label": inst[1],
+        "race_distance_km": float(inst[2]) if inst[2] is not None else None,
+        "available_weeks": inst[3],
+        "target_weekly_hours": float(inst[4]) if inst[4] is not None else None,
+        "created_at": str(inst[5]),
+        "workouts": [
+            {
+                "week_number": r[0],
+                "day_name": r[1],
+                "workout_uid": r[2],
+                "notes": r[3],
+                "workout_name": r[4],
+                "workout_type": r[5],
+                "duration_minutes": float(r[6]) if r[6] is not None else None,
+                "intensity": r[7],
+            }
+            for r in workout_rows
+        ],
+    }
+
+    if args.output:
+        output_path = Path(args.output).expanduser().resolve()
+    else:
+        output_path = Path(f"exports/plan_instance_{inst[0]}.json").resolve()
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+
+    print(f"EXPORTED: instance_id={inst[0]} workouts={len(workout_rows)} file={output_path}")
+
+
 def _cmd_analyze_plan(args: argparse.Namespace) -> None:
     plan_path = Path(args.plan).expanduser().resolve()
     if not plan_path.exists():
@@ -170,6 +249,11 @@ def _build_parser() -> argparse.ArgumentParser:
     export_csv = subparsers.add_parser("export-csv", help="Export the workout library to a CSV file")
     export_csv.add_argument("--output", default="exports/workout_library.csv", help="Destination CSV path")
     export_csv.set_defaults(func=_cmd_export_csv)
+
+    export_plan_json = subparsers.add_parser("export-plan-json", help="Export a generated plan instance to JSON")
+    export_plan_json.add_argument("--instance-id", type=int, help="Plan instance ID (default: latest instance)")
+    export_plan_json.add_argument("--output", help="Destination JSON path (default: exports/plan_instance_<id>.json)")
+    export_plan_json.set_defaults(func=_cmd_export_plan_json)
 
     analyze_plan = subparsers.add_parser("analyze-plan", help="Analyze a source 80/20 plan to learn weekly templates")
     analyze_plan.add_argument("--plan", required=True, help="Path to source plan file (CSV format)")

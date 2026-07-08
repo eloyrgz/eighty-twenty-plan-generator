@@ -64,6 +64,14 @@ Export the workout library to CSV:
 python -m plan_generator.cli export-csv --output exports/workout_library.csv
 ```
 
+Export a generated plan instance to JSON:
+
+```bash
+python -m plan_generator.cli export-plan-json --instance-id 2 --output exports/plan_instance_2.json
+```
+
+If `--instance-id` is omitted, the latest generated plan instance is exported.
+
 ### Phase 2: Analyze Source Plans
 
 Analyze a source 80/20 plan to learn weekly templates and progression patterns:
