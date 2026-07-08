@@ -15,17 +15,23 @@ class WorkoutLibraryInferTypeTests(unittest.TestCase):
 
     def test_infers_additional_code_families(self) -> None:
         self.assertEqual(_infer_type("RSP21", ""), "Variable-Int")
-        self.assertEqual(_infer_type("RLFF1", ""), "Fast Finish")
+        self.assertEqual(_infer_type("RLFF1", ""), "Endurance")
         self.assertEqual(_infer_type("RLSP1", ""), "Variable-Int")
         self.assertEqual(_infer_type("RMP002", ""), "Marathon Pace")
-        self.assertEqual(_infer_type("RA005 Acceleration Run", ""), "Accelerations")
+        self.assertEqual(_infer_type("RA005", ""), "Intervals")
         self.assertEqual(_infer_type("RD003 Depletion Run", ""), "Endurance")
-        self.assertEqual(_infer_type("RAe10", ""), "Accelerations")
+        self.assertEqual(_infer_type("RAe10", ""), "Intervals")
         self.assertEqual(_infer_type("RS001", ""), "Strength")
         self.assertEqual(_infer_type("RLI4", ""), "Over-Under/LI")
         self.assertEqual(_infer_type("RSI6", ""), "Intervals")
         self.assertEqual(_infer_type("RCI10", ""), "Cruise")
         self.assertEqual(_infer_type("RCl7", ""), "Cruise")
+        self.assertEqual(_infer_type("RFF032 Fast Finish", ""), "Fast Finish")
+        self.assertEqual(_infer_type("RFR014 Fartlek Run", ""), "Fartlek")
+        self.assertEqual(_infer_type("RSS010 Steady State Run", ""), "Steady State")
+        self.assertEqual(_infer_type("RAN1", ""), "Intervals")
+        self.assertEqual(_infer_type("RMI3", ""), "Over-Under/LI")
+        self.assertEqual(_infer_type("RL005", ""), "Endurance")
 
     def test_preserves_existing_keyword_matching(self) -> None:
         self.assertEqual(_infer_type("Critical Velocity Builder", ""), "CV")
