@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+exports/
+data/workouts_from_levels.zip

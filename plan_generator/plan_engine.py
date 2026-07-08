@@ -1,0 +1,378 @@
+"""
+Plan Generator Engine — Phase 3
+
+Generates a personalised Ultra 50K training plan by:
+1. Loading a source blueprint (L1 or L2) from the DB
+2. Scaling weekly hours and long-run targets to the athlete's inputs
+3. Selecting the best matching workout from the workout_library for each slot
+4. Inserting recovery runs after high-load days when target_weekly_hours >= 6h
+5. Storing the result in plan_instances / plan_instance_workouts
+
+Inputs (via generate_plan()):
+    db              PlanGeneratorDB
+    schema          str
+    blueprint_id    int  — which source blueprint to scale from (1=L1, 2=L2)
+    athlete_label   str  — free-text label, e.g. "Eloy 2027 race"
+    available_weeks int  — 10–22, defaults to 18
+    target_hours    float — avg weekly hours (3.5–12.0)
+    current_ctl     float — athlete's current CTL; used to skip base weeks
+    max_long_run_h  float — cap on longest run in hours (default 4.0)
+    include_recovery bool — force recovery run after long/high-load day
+    race_distance_km float — target race distance (default 50)
+
+Returns: dict with plan_instance_id and week summary
+"""
+from __future__ import annotations
+
+import math
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .db import PlanGeneratorDB
+
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
+
+def generate_plan(
+    db: "PlanGeneratorDB",
+    schema: str,
+    blueprint_id: int,
+    athlete_label: str,
+    available_weeks: int = 18,
+    target_hours: float = 5.7,
+    current_ctl: float = 0.0,
+    max_long_run_h: float = 4.0,
+    include_recovery: bool | None = None,
+    race_distance_km: float = 50.0,
+) -> dict:
+    # Auto-decide recovery runs if caller didn't override
+    if include_recovery is None:
+        include_recovery = target_hours >= 6.0
+
+    # Load source weekly templates
+    templates = _load_templates(db, schema, blueprint_id)
+    if not templates:
+        return {"status": "error", "reason": f"No weekly templates found for blueprint_id={blueprint_id}"}
+
+    # Scale templates to match available_weeks
+    scaled = _scale_weeks(templates, available_weeks)
+
+    # Compute per-week target hours based on athlete volume
+    weekly_targets = _compute_weekly_hours(scaled, target_hours)
+
+    # Optionally skip initial base weeks if athlete has high CTL
+    skip_weeks = _ctl_skip_count(current_ctl, scaled)
+
+    # Load workout library
+    library = _load_workout_library(db, schema)
+
+    # Create plan instance
+    instance_id = _create_instance(
+        db, schema,
+        athlete_label=athlete_label,
+        race_distance_km=race_distance_km,
+        available_weeks=available_weeks,
+        target_weekly_hours=target_hours,
+        max_long_run_minutes=int(max_long_run_h * 60),
+    )
+
+    week_summaries = []
+    for week_num, template in enumerate(scaled, start=1):
+        if week_num <= skip_weeks:
+            continue
+
+        target_h = weekly_targets[week_num - 1]
+        is_recovery = template.get("is_recovery", False)
+        focus = template.get("key_focus", "")
+        phase = template.get("phase_name", "Build")
+
+        workouts = _select_week_workouts(
+            template=template,
+            library=library,
+            target_hours=target_h,
+            is_recovery=is_recovery,
+            max_long_run_h=max_long_run_h,
+            include_recovery=include_recovery,
+        )
+
+        for day_name, workout_uid, notes in workouts:
+            db.execute(
+                f"""
+                INSERT INTO {schema}.plan_instance_workouts
+                    (plan_instance_id, week_number, day_name, workout_uid, notes)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (instance_id, week_num, day_name, workout_uid, notes),
+            )
+
+        week_summaries.append({
+            "week": week_num,
+            "phase": phase,
+            "target_hours": round(target_h, 1),
+            "is_recovery": is_recovery,
+            "workouts": len(workouts),
+            "workout_ids": [w[1] for w in workouts],
+        })
+
+    return {
+        "status": "ok",
+        "plan_instance_id": instance_id,
+        "athlete_label": athlete_label,
+        "weeks_generated": len(week_summaries),
+        "skip_base_weeks": skip_weeks,
+        "summary": week_summaries,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+def _load_templates(db: "PlanGeneratorDB", schema: str, blueprint_id: int) -> list[dict]:
+    rows = db.fetchall(
+        f"""
+        SELECT week_number, phase_name, target_hours, key_focus, is_recovery
+        FROM {schema}.weekly_templates
+        WHERE blueprint_id = %s
+        ORDER BY week_number
+        """,
+        (blueprint_id,),
+    )
+    return [
+        {
+            "week_number": r[0],
+            "phase_name": r[1],
+            "target_hours": float(r[2]) if r[2] else None,
+            "key_focus": r[3],
+            "is_recovery": bool(r[4]),
+        }
+        for r in rows
+    ]
+
+
+def _scale_weeks(templates: list[dict], available_weeks: int) -> list[dict]:
+    """
+    Stretch or compress the template list to available_weeks.
+    Strategy:
+    - If shrinking: drop weeks from the early base proportionally, preserve taper.
+    - If expanding: repeat mid-build weeks.
+    """
+    src_len = len(templates)
+    if src_len == available_weeks:
+        return list(templates)
+
+    # Always preserve first 1 week (orientation) and last 2 weeks (taper)
+    head = templates[:1]
+    tail = templates[-2:]
+    body = templates[1:-2]
+
+    target_body = available_weeks - 3
+    current_body = len(body)
+
+    if target_body <= 0:
+        # Degenerate: very short plan
+        result = head + tail[:available_weeks - 1]
+        return result[:available_weeks]
+
+    if target_body == current_body:
+        return list(templates)
+
+    # Resample body using nearest-neighbour indices
+    resampled_body = []
+    for i in range(target_body):
+        src_idx = round(i * (current_body - 1) / max(target_body - 1, 1))
+        src_idx = min(src_idx, current_body - 1)
+        resampled_body.append(body[src_idx])
+
+    return head + resampled_body + tail
+
+
+def _compute_weekly_hours(templates: list[dict], avg_target: float) -> list[float]:
+    """
+    Scale each week's hours so that the plan average matches avg_target.
+    Preserves the load-shape of the template (recovery dips, peak weeks).
+    """
+    src_hours = [t.get("target_hours") or avg_target for t in templates]
+    src_avg = sum(src_hours) / len(src_hours)
+    if src_avg == 0:
+        return [avg_target] * len(templates)
+    ratio = avg_target / src_avg
+    return [round(h * ratio, 2) for h in src_hours]
+
+
+def _ctl_skip_count(current_ctl: float, templates: list[dict]) -> int:
+    """
+    If the athlete already has a high CTL, skip the early base weeks.
+    CTL >= 40: skip 0 weeks (already fit enough to start the plan)
+    CTL >= 55: skip 2 base weeks
+    CTL >= 70: skip 4 base weeks
+    Returns number of weeks to skip from the start.
+    """
+    if current_ctl >= 70:
+        return 4
+    if current_ctl >= 55:
+        return 2
+    return 0
+
+
+def _load_workout_library(db: "PlanGeneratorDB", schema: str) -> dict[str, dict]:
+    """
+    Load the workout library keyed by workout_uid.
+    Falls back to an empty dict if the library is empty — workouts will be
+    referenced by their source plan uid instead.
+    """
+    rows = db.fetchall(
+        f"""
+        SELECT workout_uid, workout_name, workout_type,
+               duration_minutes, intensity, purpose
+        FROM {schema}.workout_library
+        """,
+    )
+    return {
+        r[0]: {
+            "uid": r[0],
+            "name": r[1],
+            "type": r[2],
+            "duration_min": float(r[3]) if r[3] else None,
+            "intensity": r[4],
+            "purpose": r[5],
+        }
+        for r in rows
+    }
+
+
+def _create_instance(
+    db: "PlanGeneratorDB",
+    schema: str,
+    *,
+    athlete_label: str,
+    race_distance_km: float,
+    available_weeks: int,
+    target_weekly_hours: float,
+    max_long_run_minutes: int,
+) -> int:
+    rows = db.fetchall(
+        f"""
+        INSERT INTO {schema}.plan_instances
+            (athlete_label, race_distance_km, available_weeks,
+             target_weekly_hours, max_long_run_minutes)
+        VALUES (%s, %s, %s, %s, %s)
+        RETURNING id
+        """,
+        (athlete_label, race_distance_km, available_weeks,
+         target_weekly_hours, max_long_run_minutes),
+    )
+    return rows[0][0]
+
+
+# ---------------------------------------------------------------------------
+# Workout slot selection
+# ---------------------------------------------------------------------------
+
+# Standard 80/20 week template: each entry is (day_name, role)
+# role determines which workout type to slot in
+_WEEK_SLOTS_NORMAL = [
+    ("Mon", "quality"),      # fast finish / fartlek / CV
+    ("Tue", "foundation"),
+    ("Wed", "foundation"),
+    ("Thu", "quality"),      # hills / tempo / progression
+    ("Fri", "foundation"),
+    ("Sat", "foundation"),
+    ("Sun", "long"),         # endurance run
+]
+
+_WEEK_SLOTS_RECOVERY = [
+    ("Mon", "recovery"),
+    ("Tue", "foundation"),
+    ("Wed", "quality_light"), # fartlek / fast finish (short)
+    ("Thu", "foundation"),
+    ("Fri", "foundation"),
+    ("Sun", "long_short"),   # shorter endurance run
+]
+
+# Map roles to preferred workout types
+_ROLE_TYPE_PREFS: dict[str, list[str]] = {
+    "quality":       ["CV", "Tempo", "Progression", "Fartlek", "Over-Under/LI", "Fast Finish"],
+    "quality_light": ["Fartlek", "Fast Finish", "Progression Intervals"],
+    "foundation":    ["Foundation"],
+    "long":          ["Long Run", "Depletion"],
+    "long_short":    ["Long Run"],
+    "recovery":      ["Recovery"],
+}
+
+# Synthetic uids used when the library is empty (fallback to role labels)
+_FALLBACK_UID = "placeholder:{role}"
+
+
+def _select_week_workouts(
+    template: dict,
+    library: dict[str, dict],
+    target_hours: float,
+    is_recovery: bool,
+    max_long_run_h: float,
+    include_recovery: bool,
+) -> list[tuple[str, str, str]]:
+    """
+    Returns list of (day_name, workout_uid, notes) for one training week.
+    Picks workouts from the library if available; otherwise uses role-based
+    placeholder uids so the schedule can still be inspected and later matched
+    to real workouts.
+    """
+    slots = _WEEK_SLOTS_RECOVERY if is_recovery else _WEEK_SLOTS_NORMAL
+
+    # Build a lookup of library workouts by type
+    by_type: dict[str, list[dict]] = {}
+    for w in library.values():
+        t = w.get("type") or "Unknown"
+        by_type.setdefault(t, []).append(w)
+
+    # Scale long run duration proportionally to target hours
+    long_run_target_min = min(
+        max_long_run_h * 60,
+        max(60.0, target_hours * 60 * 0.35),  # long run ≈ 35% of weekly volume
+    )
+
+    result: list[tuple[str, str, str]] = []
+    used_uids: set[str] = set()
+
+    for day_name, role in slots:
+        prefs = _ROLE_TYPE_PREFS.get(role, ["Foundation"])
+        uid = None
+        notes = ""
+
+        for pref_type in prefs:
+            candidates = [
+                w for w in by_type.get(pref_type, [])
+                if w["uid"] not in used_uids
+            ]
+            if role in ("long", "long_short") and candidates:
+                # Pick the candidate whose duration is closest to target
+                def dist(w: dict) -> float:
+                    d = w.get("duration_min") or 60.0
+                    return abs(d - long_run_target_min)
+                candidates.sort(key=dist)
+
+            if candidates:
+                chosen = candidates[0]
+                uid = chosen["uid"]
+                used_uids.add(uid)
+                notes = f"{role}:{pref_type}"
+                break
+
+        if uid is None:
+            uid = _FALLBACK_UID.format(role=role)
+            notes = f"placeholder:{role}"
+
+        result.append((day_name, uid, notes))
+
+    # Insert recovery run after Sunday long run if enabled and not a recovery week
+    if include_recovery and not is_recovery:
+        rec_candidates = [
+            w for w in by_type.get("Recovery", [])
+            if w["uid"] not in used_uids
+        ]
+        rec_uid = rec_candidates[0]["uid"] if rec_candidates else _FALLBACK_UID.format(role="recovery")
+        result.append(("Mon+1", rec_uid, "recovery:post-long"))
+
+    return result

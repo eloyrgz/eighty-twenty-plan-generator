@@ -1,0 +1,131 @@
+# 80/20 Plan Generator
+
+Reusable training-plan generator focused on reverse-engineering official 80/20 workout libraries and producing new plans from structured rules.
+
+## Scope
+
+This repository is responsible for:
+
+- Workout library ingestion from source ZIP files
+- Isolated Postgres schema for planning data
+- Reverse-engineering source plans into structured templates
+- Generating new plans from reusable rules
+- Exporting plans to downstream tools
+
+This repository is not responsible for chatbot runtime, injury workflows, or Telegram delivery.
+
+## Requirements
+
+- Python 3.10+
+- Postgres or Supabase Postgres
+- `.env` file with database connection
+
+## Environment
+
+```env
+SUPABASE_DB_URI=postgresql://...
+SUPABASE_POOLER_DB_URI=postgresql://...
+PLAN_GEN_SCHEMA=plan_gen
+```
+
+## Install
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Usage
+
+### Phase 1: Build Workout Library
+
+Initialize schema:
+
+```bash
+python -m plan_generator.cli init-db
+```
+
+Import workouts from ZIP files:
+
+```bash
+python -m plan_generator.cli import-workouts --zip /path/to/zip1.zip /path/to/zip2.zip
+```
+
+Show workout summary:
+
+```bash
+python -m plan_generator.cli summary
+```
+
+Export the workout library to CSV:
+
+```bash
+python -m plan_generator.cli export-csv --output exports/workout_library.csv
+```
+
+### Phase 2: Analyze Source Plans
+
+Analyze a source 80/20 plan to learn weekly templates and progression patterns:
+
+```bash
+python -m plan_generator.cli analyze-plan --plan /path/to/official_plan.csv --verbose
+```
+
+**Plan CSV format** (minimal example):
+
+```
+Week,Day,Workout,Name
+1,Mon,RCV-1,Critical Velocity
+1,Wed,RF-2,Foundation
+1,Sat,LR-1,Long Run
+2,Mon,RCV-2,Critical Velocity
+2,Wed,RF-3,Foundation
+2,Fri,T-1,Tempo
+2,Sat,LR-2,Long Run
+```
+
+The analyzer will:
+1. Map workout identifiers to the imported library
+2. Extract weekly structures, phases, and progressions
+3. Store templates in the database for later plan generation
+
+## Implementation Status
+
+**Phase 1 – Workout Library (✓ Complete)**
+- Create isolated DB schema and tables ✅
+- Import workout metadata from ZIP files ✅
+- Handle nested ZIPs and binary FIT files ✅
+- Summarize the imported workout library ✅
+- Export library to CSV ✅
+
+**Phase 2 – Reverse-engineer Plans (✓ In Progress)**
+- Analyze source plans to extract weekly templates ✅
+- Learn progression patterns and phase structure ✅
+- Map workouts to library UIDs ✅
+- Store blueprints for future generation ✅
+
+**Phase 3 – Plan Generation (Planned)**
+- Build a rules engine for adaptive 8/10/12/16-week plans
+- CSV, Markdown, PDF exports
+- Intervals.icu and TrainingPeaks format support
+
+## Current Data Model
+
+**workout_library** — indexed by `workout_uid`
+
+```
+workout_uid | workout_name | workout_type | intensity | purpose | source_zip | source_file
+```
+
+**plan_blueprints** — stores analyzed plans
+
+```
+id | blueprint_name | total_weeks | created_at
+```
+
+**weekly_templates** — learned weekly structures
+
+```
+id | blueprint_id | week_number | phase_name | target_hours | key_focus | is_recovery
+```

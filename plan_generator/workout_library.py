@@ -1,0 +1,317 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from xml.etree import ElementTree
+
+from .db import PlanGeneratorDB
+
+ZONE_REGEX = re.compile(r"Z[1-5](?:\s*[-/]\s*Z[1-5])?", re.IGNORECASE)
+TSS_REGEX = re.compile(r"\bTSS\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\b", re.IGNORECASE)
+MIN_REGEX = re.compile(r"\b([0-9]{1,3})\s*min\b", re.IGNORECASE)
+SEC_REGEX = re.compile(r"\bDuration\s*=\s*\"?([0-9]{1,6})\"?", re.IGNORECASE)
+
+TYPE_KEYWORDS = {
+    "foundation": "Foundation",
+    "recovery": "Recovery",
+    "cv": "CV",
+    "critical velocity": "CV",
+    "cruise": "Cruise",
+    "hill": "Hills",
+    "strength": "Strength",
+    "tempo": "Tempo",
+    "threshold": "Threshold",
+    "long run": "Long Run",
+    "endurance": "Endurance",
+    "interval": "Intervals",
+}
+
+PURPOSE_BY_TYPE = {
+    "Foundation": "Aerobic development",
+    "Recovery": "Recovery and low stress",
+    "CV": "VO2max and top-end aerobic power",
+    "Cruise": "Lactate clearance and threshold support",
+    "Hills": "Strength endurance and climbing economy",
+    "Strength": "Neuromuscular strength and resilience",
+    "Tempo": "Sustainable race-pace efficiency",
+    "Threshold": "Raise lactate threshold",
+    "Long Run": "Endurance durability",
+    "Endurance": "Aerobic durability",
+    "Intervals": "Structured quality session",
+}
+
+
+@dataclass
+class WorkoutRecord:
+    workout_uid: str
+    source_zip: str
+    source_file: str
+    workout_name: str
+    workout_type: str | None
+    duration_minutes: float | None
+    tss: float | None
+    intensity: str | None
+    purpose: str | None
+    hr_zones: str | None
+    metadata: dict
+    raw_text: str
+
+
+def _decode_bytes(raw: bytes) -> str:
+    for encoding in ("utf-8", "utf-16", "latin-1"):
+        try:
+            return raw.decode(encoding).replace("\x00", "")
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="ignore").replace("\x00", "")
+
+
+def _extract_name(text: str, fallback: str) -> str:
+    name_match = re.search(r"<name>(.*?)</name>", text, re.IGNORECASE | re.DOTALL)
+    if name_match:
+        return re.sub(r"\s+", " ", name_match.group(1)).strip()
+
+    first_line = text.strip().splitlines()[0] if text.strip() else ""
+    if 2 <= len(first_line) <= 80:
+        return first_line.strip()
+    return fallback
+
+
+def _extract_duration_minutes(text: str) -> float | None:
+    minute_matches = [int(m) for m in MIN_REGEX.findall(text)]
+    if minute_matches:
+        return float(max(minute_matches))
+
+    sec_matches = [int(m) for m in SEC_REGEX.findall(text)]
+    if sec_matches:
+        return round(sum(sec_matches) / 60.0, 2)
+
+    try:
+        root = ElementTree.fromstring(text)
+        durations = []
+        for elem in root.iter():
+            duration = elem.attrib.get("Duration")
+            if duration and duration.isdigit():
+                durations.append(int(duration))
+        if durations:
+            return round(sum(durations) / 60.0, 2)
+    except ElementTree.ParseError:
+        return None
+    return None
+
+
+def _extract_hr_zones(text: str) -> str | None:
+    zones = sorted({z.upper().replace(" ", "") for z in ZONE_REGEX.findall(text)})
+    if not zones:
+        return None
+    return ", ".join(zones)
+
+
+def _infer_type(name: str, text: str) -> str | None:
+    candidate = f"{name} {text}".lower()
+    for key, normalized in TYPE_KEYWORDS.items():
+        if key in candidate:
+            return normalized
+    return None
+
+
+def _infer_intensity(workout_type: str | None, zones: str | None) -> str | None:
+    if workout_type in {"Recovery", "Foundation", "Endurance", "Long Run"}:
+        return "Low"
+    if workout_type in {"CV", "Cruise", "Threshold", "Intervals", "Hills"}:
+        return "Moderate-High"
+    if zones and ("Z4" in zones or "Z5" in zones):
+        return "Moderate-High"
+    if zones:
+        return "Low-Moderate"
+    return None
+
+
+def _infer_purpose(workout_type: str | None) -> str | None:
+    if not workout_type:
+        return None
+    return PURPOSE_BY_TYPE.get(workout_type)
+
+
+def _stable_uid(source_zip: str, source_file: str, workout_name: str) -> str:
+    base = f"{source_zip}::{source_file}::{workout_name}".encode("utf-8")
+    digest = hashlib.sha1(base).hexdigest()[:12]
+    stem = re.sub(r"[^A-Za-z0-9]+", "-", workout_name).strip("-")[:30]
+    return f"WK-{stem}-{digest}" if stem else f"WK-{digest}"
+
+
+def _parse_zip_member(zip_name: str, member_name: str, raw: bytes) -> WorkoutRecord | None:
+    lower_name = member_name.lower()
+    if lower_name.endswith("/"):
+        return None
+    if not lower_name.endswith((".txt", ".zwo", ".json", ".xml", ".mrc", ".csv", ".fit")):
+        return None
+
+    if lower_name.endswith(".fit"):
+        fallback_name = Path(member_name).stem.replace("_", " ").strip()
+        workout_type = _infer_type(fallback_name, member_name)
+        purpose = _infer_purpose(workout_type)
+        workout_uid = _stable_uid(zip_name, member_name, fallback_name)
+
+        return WorkoutRecord(
+            workout_uid=workout_uid,
+            source_zip=zip_name,
+            source_file=member_name,
+            workout_name=fallback_name or member_name,
+            workout_type=workout_type,
+            duration_minutes=None,
+            tss=None,
+            intensity=_infer_intensity(workout_type, None),
+            purpose=purpose,
+            hr_zones=None,
+            metadata={
+                "byte_size": len(raw),
+                "file_extension": ".fit",
+                "parser_mode": "filename_only",
+            },
+            raw_text="",
+        )
+
+    text = _decode_bytes(raw)
+    if not text.strip():
+        return None
+
+    fallback_name = Path(member_name).stem.replace("_", " ").strip()
+    workout_name = _extract_name(text, fallback=fallback_name or member_name)
+    duration_minutes = _extract_duration_minutes(text)
+
+    tss_match = TSS_REGEX.search(text)
+    tss = float(tss_match.group(1)) if tss_match else None
+
+    hr_zones = _extract_hr_zones(text)
+    workout_type = _infer_type(workout_name, text)
+    intensity = _infer_intensity(workout_type, hr_zones)
+    purpose = _infer_purpose(workout_type)
+    workout_uid = _stable_uid(zip_name, member_name, workout_name)
+
+    metadata = {
+        "byte_size": len(raw),
+        "file_extension": Path(member_name).suffix.lower(),
+        "has_xml_name_tag": "<name>" in text.lower(),
+    }
+
+    return WorkoutRecord(
+        workout_uid=workout_uid,
+        source_zip=zip_name,
+        source_file=member_name,
+        workout_name=workout_name,
+        workout_type=workout_type,
+        duration_minutes=duration_minutes,
+        tss=tss,
+        intensity=intensity,
+        purpose=purpose,
+        hr_zones=hr_zones,
+        metadata=metadata,
+        raw_text=text[:12000],
+    )
+
+
+def _iter_workout_records(zip_name: str, zf: zipfile.ZipFile, prefix: str = ""):
+    for member in zf.namelist():
+        raw = zf.read(member)
+        member_path = f"{prefix}{member}" if prefix else member
+
+        if member.lower().endswith(".zip"):
+            with zipfile.ZipFile(io.BytesIO(raw), "r") as nested_zip:
+                yield from _iter_workout_records(zip_name, nested_zip, prefix=f"{member_path}::")
+            continue
+
+        rec = _parse_zip_member(zip_name, member_path, raw)
+        if rec:
+            yield rec
+
+
+def import_workouts_from_zip(db: PlanGeneratorDB, schema: str, zip_path: Path) -> dict:
+    """Parse one ZIP and upsert extracted workout metadata into workout_library."""
+    inserted = 0
+    parsed = 0
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for rec in _iter_workout_records(zip_path.name, zf):
+            parsed += 1
+
+            upsert_sql = f"""
+            INSERT INTO {schema}.workout_library (
+                workout_uid, source_zip, source_file, workout_name, workout_type,
+                duration_minutes, tss, intensity, purpose, hr_zones, metadata, raw_text
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+            ON CONFLICT (workout_uid) DO UPDATE SET
+                source_zip = EXCLUDED.source_zip,
+                source_file = EXCLUDED.source_file,
+                workout_name = EXCLUDED.workout_name,
+                workout_type = EXCLUDED.workout_type,
+                duration_minutes = EXCLUDED.duration_minutes,
+                tss = EXCLUDED.tss,
+                intensity = EXCLUDED.intensity,
+                purpose = EXCLUDED.purpose,
+                hr_zones = EXCLUDED.hr_zones,
+                metadata = EXCLUDED.metadata,
+                raw_text = EXCLUDED.raw_text;
+            """
+            db.execute(
+                upsert_sql,
+                (
+                    rec.workout_uid,
+                    rec.source_zip,
+                    rec.source_file,
+                    rec.workout_name,
+                    rec.workout_type,
+                    rec.duration_minutes,
+                    rec.tss,
+                    rec.intensity,
+                    rec.purpose,
+                    rec.hr_zones,
+                    json.dumps(rec.metadata),
+                    rec.raw_text,
+                ),
+            )
+            inserted += 1
+
+    return {
+        "zip": str(zip_path),
+        "parsed": parsed,
+        "upserted": inserted,
+    }
+
+
+def summarize_workout_library(db: PlanGeneratorDB, schema: str) -> list[tuple]:
+    sql = f"""
+    SELECT
+        COALESCE(workout_type, 'Unknown') AS workout_type,
+        COUNT(*) AS workouts,
+        ROUND(AVG(duration_minutes)::numeric, 1) AS avg_minutes
+    FROM {schema}.workout_library
+    GROUP BY 1
+    ORDER BY workouts DESC;
+    """
+    return db.fetchall(sql)
+
+
+def fetch_workout_library_rows(db: PlanGeneratorDB, schema: str) -> list[tuple]:
+    sql = f"""
+    SELECT
+        workout_uid,
+        workout_name,
+        COALESCE(workout_type, 'Unknown') AS workout_type,
+        duration_minutes,
+        tss,
+        intensity,
+        purpose,
+        hr_zones,
+        source_zip,
+        source_file
+    FROM {schema}.workout_library
+    ORDER BY workout_type, workout_name, workout_uid;
+    """
+    return db.fetchall(sql)
