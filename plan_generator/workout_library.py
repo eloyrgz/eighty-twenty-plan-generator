@@ -32,20 +32,25 @@ TYPE_KEYWORDS = {
 }
 
 TYPE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(rre|recovery)\b", re.IGNORECASE), "Recovery"),
-    (re.compile(r"\b(rf\d|rf0|rf2|foundation)\b", re.IGNORECASE), "Foundation"),
-    (re.compile(r"\b(er\d|endurance|long\s*run|depletion)\b", re.IGNORECASE), "Endurance"),
-    (re.compile(r"\b(rff|fast\s*finish)\b", re.IGNORECASE), "Fast Finish"),
-    (re.compile(r"\b(rfr|fartlek)\b", re.IGNORECASE), "Fartlek"),
-    (re.compile(r"\b(rpi|progression\s*intervals)\b", re.IGNORECASE), "Progression Intervals"),
-    (re.compile(r"\b(rp\d|progression)\b", re.IGNORECASE), "Progression"),
-    (re.compile(r"\b(rcv|critical\s*velocity|cv)\b", re.IGNORECASE), "CV"),
-    (re.compile(r"\b(rhr|hill)\b", re.IGNORECASE), "Hills"),
-    (re.compile(r"\b(rt\d|tempo)\b", re.IGNORECASE), "Tempo"),
-    (re.compile(r"\b(rss|steady\s*state)\b", re.IGNORECASE), "Steady State"),
+    (re.compile(r"\b(rre\d*|recovery)\b", re.IGNORECASE), "Recovery"),
+    (re.compile(r"\b(rf\d+|foundation)\b", re.IGNORECASE), "Foundation"),
+    (re.compile(r"\b(er\d+|rl\d+|rlms|endurance|long\s*run|depletion)\b", re.IGNORECASE), "Endurance"),
+    (re.compile(r"\b(ra\d+|acceleration)\b", re.IGNORECASE), "Accelerations"),
+    (re.compile(r"\b(rsp\d+|speed\s*play|vo2max\s*/?\s*speed)\b", re.IGNORECASE), "Variable-Int"),
+    (re.compile(r"\b(rlsp\d+)\b", re.IGNORECASE), "Variable-Int"),
+    (re.compile(r"\b(rlff\d+|rff\d+|fast\s*finish)\b", re.IGNORECASE), "Fast Finish"),
+    (re.compile(r"\b(rfr\d+|fartlek)\b", re.IGNORECASE), "Fartlek"),
+    (re.compile(r"\b(rpi\d*|progression\s*intervals)\b", re.IGNORECASE), "Progression Intervals"),
+    (re.compile(r"\b(rp\d+|progression)\b", re.IGNORECASE), "Progression"),
+    (re.compile(r"\b(rcv\d*|critical\s*velocity|cv)\b", re.IGNORECASE), "CV"),
+    (re.compile(r"\b(rhr\d+|hill)\b", re.IGNORECASE), "Hills"),
+    (re.compile(r"\b(rt\d+|rta\d+|tempo|taper)\b", re.IGNORECASE), "Tempo"),
+    (re.compile(r"\b(rss\d*|steady\s*state)\b", re.IGNORECASE), "Steady State"),
+    (re.compile(r"\b(rmp\d+|marathon\s*pace)\b", re.IGNORECASE), "Marathon Pace"),
+    (re.compile(r"\b(rd\d+|depletion)\b", re.IGNORECASE), "Endurance"),
     (re.compile(r"\b(our|over\s*/?\s*under|lir)\b", re.IGNORECASE), "Over-Under/LI"),
-    (re.compile(r"\b(rdi|descending)\b", re.IGNORECASE), "Descending-Int"),
-    (re.compile(r"\b(rvi|variable)\b", re.IGNORECASE), "Variable-Int"),
+    (re.compile(r"\b(rdi\d*|descending)\b", re.IGNORECASE), "Descending-Int"),
+    (re.compile(r"\b(rvi\d*|variable)\b", re.IGNORECASE), "Variable-Int"),
 ]
 
 PURPOSE_BY_TYPE = {
@@ -66,6 +71,9 @@ PURPOSE_BY_TYPE = {
     "Fast Finish": "Late-race stamina and pacing control",
     "Steady State": "Sustained sub-threshold conditioning",
     "Over-Under/LI": "Lactate clearance under variable effort",
+    "Marathon Pace": "Race-specific sustained pacing",
+    "Accelerations": "Strides and neuromuscular turnover",
+    "Variable-Int": "Variable-intensity speed and economy",
 }
 
 
@@ -137,14 +145,17 @@ def _extract_hr_zones(text: str) -> str | None:
 
 def _infer_type(name: str, text: str) -> str | None:
     candidate = f"{name} {text}"
+    normalized = re.sub(r"[_\-]+", " ", candidate)
+    normalized = re.sub(r"\s+", " ", normalized)
+
     for pattern, mapped in TYPE_PATTERNS:
-        if pattern.search(candidate):
+        if pattern.search(normalized):
             return mapped
 
-    lower_candidate = candidate.lower()
-    for key, normalized in TYPE_KEYWORDS.items():
+    lower_candidate = normalized.lower()
+    for key, normalized_type in TYPE_KEYWORDS.items():
         if key in lower_candidate:
-            return normalized
+            return normalized_type
     return None
 
 
