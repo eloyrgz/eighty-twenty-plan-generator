@@ -38,6 +38,21 @@ pip install -r requirements.txt
 
 ## Usage
 
+### One-Command Workflow
+
+Run the full workflow with defaults from this repo:
+
+```bash
+make pipeline
+```
+
+Useful overrides:
+
+```bash
+make generate BLUEPRINT_ID=4 LABEL="Eloy 2027 Ultra 50K" HOURS=7.0 CTL=42
+make pipeline WORKOUT_ZIP=/path/to/workouts.zip PLAN_L1=/path/to/level1.json PLAN_L2=/path/to/level2.json
+```
+
 ### Phase 1: Build Workout Library
 
 Initialize schema:
