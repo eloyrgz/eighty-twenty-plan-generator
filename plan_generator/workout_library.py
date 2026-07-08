@@ -13,7 +13,7 @@ from .db import PlanGeneratorDB
 
 ZONE_REGEX = re.compile(r"Z[1-5](?:\s*[-/]\s*Z[1-5])?", re.IGNORECASE)
 TSS_REGEX = re.compile(r"\bTSS\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)\b", re.IGNORECASE)
-MIN_REGEX = re.compile(r"\b([0-9]{1,3})\s*min\b", re.IGNORECASE)
+MIN_REGEX = re.compile(r"\b([0-9]{1,4}(?:\.[0-9]+)?)\s*min\b", re.IGNORECASE)
 SEC_REGEX = re.compile(r"\bDuration\s*=\s*\"?([0-9]{1,6})\"?", re.IGNORECASE)
 
 TYPE_KEYWORDS = {
@@ -31,6 +31,23 @@ TYPE_KEYWORDS = {
     "interval": "Intervals",
 }
 
+TYPE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\b(rre|recovery)\b", re.IGNORECASE), "Recovery"),
+    (re.compile(r"\b(rf\d|rf0|rf2|foundation)\b", re.IGNORECASE), "Foundation"),
+    (re.compile(r"\b(er\d|endurance|long\s*run|depletion)\b", re.IGNORECASE), "Endurance"),
+    (re.compile(r"\b(rff|fast\s*finish)\b", re.IGNORECASE), "Fast Finish"),
+    (re.compile(r"\b(rfr|fartlek)\b", re.IGNORECASE), "Fartlek"),
+    (re.compile(r"\b(rpi|progression\s*intervals)\b", re.IGNORECASE), "Progression Intervals"),
+    (re.compile(r"\b(rp\d|progression)\b", re.IGNORECASE), "Progression"),
+    (re.compile(r"\b(rcv|critical\s*velocity|cv)\b", re.IGNORECASE), "CV"),
+    (re.compile(r"\b(rhr|hill)\b", re.IGNORECASE), "Hills"),
+    (re.compile(r"\b(rt\d|tempo)\b", re.IGNORECASE), "Tempo"),
+    (re.compile(r"\b(rss|steady\s*state)\b", re.IGNORECASE), "Steady State"),
+    (re.compile(r"\b(our|over\s*/?\s*under|lir)\b", re.IGNORECASE), "Over-Under/LI"),
+    (re.compile(r"\b(rdi|descending)\b", re.IGNORECASE), "Descending-Int"),
+    (re.compile(r"\b(rvi|variable)\b", re.IGNORECASE), "Variable-Int"),
+]
+
 PURPOSE_BY_TYPE = {
     "Foundation": "Aerobic development",
     "Recovery": "Recovery and low stress",
@@ -43,6 +60,12 @@ PURPOSE_BY_TYPE = {
     "Long Run": "Endurance durability",
     "Endurance": "Aerobic durability",
     "Intervals": "Structured quality session",
+    "Fartlek": "Aerobic power and pace variation",
+    "Progression": "Finish strong and improve fatigue resistance",
+    "Progression Intervals": "Controlled progression under load",
+    "Fast Finish": "Late-race stamina and pacing control",
+    "Steady State": "Sustained sub-threshold conditioning",
+    "Over-Under/LI": "Lactate clearance under variable effort",
 }
 
 
@@ -83,7 +106,7 @@ def _extract_name(text: str, fallback: str) -> str:
 
 
 def _extract_duration_minutes(text: str) -> float | None:
-    minute_matches = [int(m) for m in MIN_REGEX.findall(text)]
+    minute_matches = [float(m) for m in MIN_REGEX.findall(text)]
     if minute_matches:
         return float(max(minute_matches))
 
@@ -113,9 +136,14 @@ def _extract_hr_zones(text: str) -> str | None:
 
 
 def _infer_type(name: str, text: str) -> str | None:
-    candidate = f"{name} {text}".lower()
+    candidate = f"{name} {text}"
+    for pattern, mapped in TYPE_PATTERNS:
+        if pattern.search(candidate):
+            return mapped
+
+    lower_candidate = candidate.lower()
     for key, normalized in TYPE_KEYWORDS.items():
-        if key in candidate:
+        if key in lower_candidate:
             return normalized
     return None
 
