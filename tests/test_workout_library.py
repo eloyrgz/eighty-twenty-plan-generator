@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
-from plan_generator.workout_library import _infer_type
+from plan_generator.workout_library import _extract_fit_metadata, _infer_type, _parse_zip_member
 
 
 class WorkoutLibraryInferTypeTests(unittest.TestCase):
@@ -23,6 +24,21 @@ class WorkoutLibraryInferTypeTests(unittest.TestCase):
     def test_preserves_existing_keyword_matching(self) -> None:
         self.assertEqual(_infer_type("Critical Velocity Builder", ""), "CV")
         self.assertEqual(_infer_type("Hill Session", ""), "Hills")
+
+
+class WorkoutLibraryFitTests(unittest.TestCase):
+    def test_fit_metadata_returns_empty_without_parser(self) -> None:
+        meta = _extract_fit_metadata(b"not-a-real-fit")
+        self.assertIsInstance(meta, dict)
+
+    @patch("plan_generator.workout_library._extract_fit_metadata", return_value={"duration_minutes": 42.5, "sport": "running", "parser_mode": "fitparse"})
+    def test_parse_fit_member_uses_extracted_metadata(self, _meta_mock) -> None:
+        rec = _parse_zip_member("z.zip", "Running_Fast_Finish.zip::RFF032.fit", b"FITBIN")
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertEqual(rec.duration_minutes, 42.5)
+        self.assertEqual(rec.metadata.get("parser_mode"), "fitparse")
+        self.assertEqual(rec.workout_type, "Fast Finish")
 
 
 if __name__ == "__main__":

@@ -184,6 +184,78 @@ def _stable_uid(source_zip: str, source_file: str, workout_name: str) -> str:
     return f"WK-{stem}-{digest}" if stem else f"WK-{digest}"
 
 
+def _to_seconds(value: object) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if hasattr(value, "total_seconds"):
+        try:
+            return float(value.total_seconds())
+        except Exception:
+            return None
+    return None
+
+
+def _fit_message_values(msg: object) -> dict[str, object]:
+    values: dict[str, object] = {}
+    try:
+        for data in msg:
+            name = getattr(data, "name", None)
+            if name:
+                values[str(name)] = getattr(data, "value", None)
+    except Exception:
+        return values
+    return values
+
+
+def _extract_fit_metadata(raw: bytes) -> dict[str, object]:
+    """Best-effort FIT metadata extraction. Falls back silently on parse errors."""
+    try:
+        from fitparse import FitFile
+    except Exception:
+        return {}
+
+    try:
+        fit_file = FitFile(io.BytesIO(raw))
+        duration_seconds: float | None = None
+        sport: str | None = None
+
+        for msg in fit_file.get_messages("session"):
+            values = _fit_message_values(msg)
+
+            for key in ("total_timer_time", "total_elapsed_time"):
+                sec = _to_seconds(values.get(key))
+                if sec and sec > 0:
+                    duration_seconds = max(duration_seconds or 0.0, sec)
+
+            if not sport and values.get("sport"):
+                sport = str(values.get("sport"))
+
+        if duration_seconds is None:
+            total = 0.0
+            found = False
+            for msg in fit_file.get_messages("workout_step"):
+                values = _fit_message_values(msg)
+                duration_type = str(values.get("duration_type") or "").lower()
+                raw_value = values.get("duration_value")
+                sec = _to_seconds(raw_value)
+                if duration_type == "time" and sec and sec > 0:
+                    # Some encodings store step time in milliseconds.
+                    if sec > 10000:
+                        sec = sec / 1000.0
+                    total += sec
+                    found = True
+            if found:
+                duration_seconds = total
+
+        return {
+            "duration_minutes": round(duration_seconds / 60.0, 2) if duration_seconds else None,
+            "sport": sport,
+            "parser_mode": "fitparse",
+        }
+    except Exception:
+        return {}
+
+
 def _parse_zip_member(zip_name: str, member_name: str, raw: bytes) -> WorkoutRecord | None:
     lower_name = member_name.lower()
     if lower_name.endswith("/"):
@@ -193,7 +265,9 @@ def _parse_zip_member(zip_name: str, member_name: str, raw: bytes) -> WorkoutRec
 
     if lower_name.endswith(".fit"):
         fallback_name = Path(member_name).stem.replace("_", " ").strip()
-        workout_type = _infer_type(fallback_name, member_name)
+        fit_meta = _extract_fit_metadata(raw)
+        fit_sport = str(fit_meta.get("sport") or "")
+        workout_type = _infer_type(fallback_name, f"{member_name} {fit_sport}")
         purpose = _infer_purpose(workout_type)
         workout_uid = _stable_uid(zip_name, member_name, fallback_name)
 
@@ -203,7 +277,7 @@ def _parse_zip_member(zip_name: str, member_name: str, raw: bytes) -> WorkoutRec
             source_file=member_name,
             workout_name=fallback_name or member_name,
             workout_type=workout_type,
-            duration_minutes=None,
+            duration_minutes=fit_meta.get("duration_minutes") if fit_meta else None,
             tss=None,
             intensity=_infer_intensity(workout_type, None),
             purpose=purpose,
@@ -211,7 +285,8 @@ def _parse_zip_member(zip_name: str, member_name: str, raw: bytes) -> WorkoutRec
             metadata={
                 "byte_size": len(raw),
                 "file_extension": ".fit",
-                "parser_mode": "filename_only",
+                "parser_mode": fit_meta.get("parser_mode", "filename_only") if fit_meta else "filename_only",
+                "fit_sport": fit_sport or None,
             },
             raw_text="",
         )
