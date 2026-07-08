@@ -1,0 +1,66 @@
+import argparse
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from plan_generator import cli
+
+
+class FakeDB:
+    def __init__(self):
+        self.closed = False
+
+    def fetchall(self, sql, params=None):
+        if "FROM plan_gen.plan_instances" in sql and "WHERE id = %s" in sql:
+            if params == (99,):
+                return []
+            return [(2, "Athlete", 50.0, 18, 7.0, "2026-07-08 00:00:00+00")]
+
+        if "FROM plan_gen.plan_instances" in sql and "ORDER BY id DESC" in sql:
+            return [(2, "Athlete", 50.0, 18, 7.0, "2026-07-08 00:00:00+00")]
+
+        if "FROM plan_gen.plan_instance_workouts" in sql:
+            return [
+                (1, "Mon", "uid-1", "quality:CV", "RCV 1", "CV", 45.0, "Moderate-High"),
+                (1, "Tue", "uid-2", "foundation:Foundation", "RF 2", "Foundation", 40.0, "Low"),
+            ]
+
+        return []
+
+    def close(self):
+        self.closed = True
+
+
+class ExportPlanJsonTests(unittest.TestCase):
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_json_writes_payload(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "plan.json"
+            args = argparse.Namespace(schema="plan_gen", instance_id=2, output=str(out))
+            cli._cmd_export_plan_json(args)
+
+            self.assertTrue(out.exists())
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["plan_instance_id"], 2)
+            self.assertEqual(len(payload["workouts"]), 2)
+            self.assertEqual(payload["workouts"][0]["workout_uid"], "uid-1")
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_json_handles_missing_instance(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+        args = argparse.Namespace(schema="plan_gen", instance_id=99, output=None)
+
+        with patch("builtins.print") as mocked_print:
+            cli._cmd_export_plan_json(args)
+
+        mocked_print.assert_any_call("EXPORT FAILED: no plan instance found for id=99")
+
+
+if __name__ == "__main__":
+    unittest.main()
