@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
+from collections import Counter
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -91,6 +93,70 @@ def _cmd_export_csv(args: argparse.Namespace) -> None:
         writer.writerows(rows)
 
     print(f"EXPORTED: rows={len(rows)} file={output_path}")
+
+
+def _unknown_prefix(name: str) -> str:
+    core_name = name.split("::", 1)[1] if "::" in name else name
+    match = re.search(r"([A-Za-z]{2,4})\s*[-_]?\s*(\d{1,3})", core_name)
+    if not match:
+        match = re.search(r"\b([A-Za-z]{2,4})\d{1,3}\b", core_name)
+    if match:
+        return match.group(1).upper()
+    return "NO_CODE"
+
+
+def _cmd_quality_report(args: argparse.Namespace) -> None:
+    db = PlanGeneratorDB(get_db_uri())
+    try:
+        totals = db.fetchall(
+            f"""
+            SELECT
+                COUNT(*) AS total_workouts,
+                COUNT(*) FILTER (WHERE COALESCE(workout_type, 'Unknown') = 'Unknown') AS unknown_workouts,
+                COUNT(*) FILTER (WHERE duration_minutes IS NULL) AS missing_duration,
+                COUNT(*) FILTER (WHERE tss IS NULL) AS missing_tss,
+                COUNT(*) FILTER (WHERE metadata->>'parser_mode' = 'filename_only') AS filename_only_rows
+            FROM {args.schema}.workout_library
+            """
+        )[0]
+
+        unknown_rows = db.fetchall(
+            f"""
+            SELECT workout_uid, workout_name, source_file
+            FROM {args.schema}.workout_library
+            WHERE COALESCE(workout_type, 'Unknown') = 'Unknown'
+            ORDER BY workout_name, workout_uid
+            """
+        )
+    finally:
+        db.close()
+
+    total_workouts, unknown_workouts, missing_duration, missing_tss, filename_only_rows = totals
+    known_workouts = total_workouts - unknown_workouts
+
+    prefix_counts = Counter(_unknown_prefix(name) for _, name, _ in unknown_rows)
+
+    print(f"Total workouts: {total_workouts}")
+    print(f"Known workouts: {known_workouts}")
+    print(f"Unknown workouts: {unknown_workouts}")
+    print(f"Missing duration: {missing_duration}")
+    print(f"Missing TSS: {missing_tss}")
+    print(f"Filename-only FIT rows: {filename_only_rows}")
+
+    if unknown_rows:
+        print("Top unknown prefixes:")
+        for prefix, count in prefix_counts.most_common(args.limit):
+            print(f"  {prefix}: {count}")
+
+    if args.output:
+        output_path = Path(args.output).expanduser().resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["workout_uid", "workout_name", "source_file", "unknown_prefix"])
+            for workout_uid, workout_name, source_file in unknown_rows:
+                writer.writerow([workout_uid, workout_name, source_file, _unknown_prefix(workout_name)])
+        print(f"EXPORTED: unknown_rows={len(unknown_rows)} file={output_path}")
 
 
 def _cmd_export_plan_json(args: argparse.Namespace) -> None:
@@ -249,6 +315,11 @@ def _build_parser() -> argparse.ArgumentParser:
     export_csv = subparsers.add_parser("export-csv", help="Export the workout library to a CSV file")
     export_csv.add_argument("--output", default="exports/workout_library.csv", help="Destination CSV path")
     export_csv.set_defaults(func=_cmd_export_csv)
+
+    quality_report = subparsers.add_parser("quality-report", help="Show workout-library import health and unresolved patterns")
+    quality_report.add_argument("--limit", type=int, default=10, help="How many unknown prefixes to show (default: 10)")
+    quality_report.add_argument("--output", help="Optional CSV path for unknown workout rows")
+    quality_report.set_defaults(func=_cmd_quality_report)
 
     export_plan_json = subparsers.add_parser("export-plan-json", help="Export a generated plan instance to JSON")
     export_plan_json.add_argument("--instance-id", type=int, help="Plan instance ID (default: latest instance)")

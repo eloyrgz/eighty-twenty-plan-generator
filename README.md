@@ -64,6 +64,12 @@ Export the workout library to CSV:
 python -m plan_generator.cli export-csv --output exports/workout_library.csv
 ```
 
+Show import quality diagnostics and export unresolved rows:
+
+```bash
+python -m plan_generator.cli quality-report --limit 10 --output exports/quality_unknowns.csv
+```
+
 Export a generated plan instance to JSON:
 
 ```bash

@@ -13,6 +13,16 @@ class FakeDB:
         self.closed = False
 
     def fetchall(self, sql, params=None):
+        if "COUNT(*) AS total_workouts" in sql:
+            return [(10, 3, 4, 5, 2)]
+
+        if "WHERE COALESCE(workout_type, 'Unknown') = 'Unknown'" in sql:
+            return [
+                ("uid-a", "RSP21", "Running_Speed_Play.zip::RSP21.fit"),
+                ("uid-b", "RSP22", "Running_Speed_Play.zip::RSP22.fit"),
+                ("uid-c", "RFF032 Fast Finish", "Running_Fast_Finish.zip::RFF032.fit"),
+            ]
+
         if "FROM plan_gen.plan_instances" in sql and "WHERE id = %s" in sql:
             if params == (99,):
                 return []
@@ -60,6 +70,25 @@ class ExportPlanJsonTests(unittest.TestCase):
             cli._cmd_export_plan_json(args)
 
         mocked_print.assert_any_call("EXPORT FAILED: no plan instance found for id=99")
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_quality_report_exports_unknown_rows(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "quality.csv"
+            args = argparse.Namespace(schema="plan_gen", limit=2, output=str(out))
+
+            with patch("builtins.print") as mocked_print:
+                cli._cmd_quality_report(args)
+
+            self.assertTrue(out.exists())
+            lines = out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 4)
+            mocked_print.assert_any_call("Total workouts: 10")
+            mocked_print.assert_any_call("Unknown workouts: 3")
+            mocked_print.assert_any_call("Top unknown prefixes:")
 
 
 if __name__ == "__main__":
