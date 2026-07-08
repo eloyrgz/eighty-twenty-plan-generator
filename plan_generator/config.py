@@ -3,9 +3,16 @@ import os
 
 def get_db_uri() -> str:
     """Return the configured Postgres URI for the plan generator."""
-    db_uri = os.getenv("SUPABASE_POOLER_DB_URI") or os.getenv("SUPABASE_DB_URI")
+    db_uri = (
+        os.getenv("SUPABASE_POOLER_DB_URI")
+        or os.getenv("SUPABASE_DB_URI")
+        or os.getenv("DATABASE_URL")
+    )
     if not db_uri:
-        raise ValueError("Missing database URI. Set SUPABASE_POOLER_DB_URI or SUPABASE_DB_URI in .env.")
+        raise ValueError(
+            "Missing database URI. Set SUPABASE_POOLER_DB_URI, SUPABASE_DB_URI, "
+            "or DATABASE_URL in .env."
+        )
     return db_uri
 
 
