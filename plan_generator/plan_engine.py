@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import re
+import json
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -45,6 +46,8 @@ def generate_plan(
     current_ctl: float = 0.0,
     max_long_run_h: float = 4.0,
     include_recovery: bool | None = None,
+    preferred_long_run_day: str = "Sun",
+    max_sessions: int | None = None,
     race_distance_km: float = 50.0,
 ) -> dict:
     # Auto-decide recovery runs if caller didn't override
@@ -76,6 +79,12 @@ def generate_plan(
         available_weeks=available_weeks,
         target_weekly_hours=target_hours,
         max_long_run_minutes=int(max_long_run_h * 60),
+        constraints={
+            "preferred_long_run_day": preferred_long_run_day,
+            "max_sessions": max_sessions,
+            "include_recovery": include_recovery,
+            "current_ctl": current_ctl,
+        },
     )
 
     week_summaries = []
@@ -95,6 +104,8 @@ def generate_plan(
             is_recovery=is_recovery,
             max_long_run_h=max_long_run_h,
             include_recovery=include_recovery,
+            preferred_long_run_day=preferred_long_run_day,
+            max_sessions=max_sessions,
         )
 
         for day_name, workout_uid, notes in workouts:
@@ -252,17 +263,18 @@ def _create_instance(
     available_weeks: int,
     target_weekly_hours: float,
     max_long_run_minutes: int,
+    constraints: dict,
 ) -> int:
     rows = db.fetchall(
         f"""
         INSERT INTO {schema}.plan_instances
             (athlete_label, race_distance_km, available_weeks,
-             target_weekly_hours, max_long_run_minutes)
-        VALUES (%s, %s, %s, %s, %s)
+               target_weekly_hours, max_long_run_minutes, constraints)
+           VALUES (%s, %s, %s, %s, %s, %s::jsonb)
         RETURNING id
         """,
         (athlete_label, race_distance_km, available_weeks,
-         target_weekly_hours, max_long_run_minutes),
+            target_weekly_hours, max_long_run_minutes, json.dumps(constraints)),
     )
     return rows[0][0]
 
@@ -313,6 +325,8 @@ def _select_week_workouts(
     is_recovery: bool,
     max_long_run_h: float,
     include_recovery: bool,
+    preferred_long_run_day: str,
+    max_sessions: int | None,
 ) -> list[tuple[str, str, str]]:
     """
     Returns list of (day_name, workout_uid, notes) for one training week.
@@ -320,7 +334,12 @@ def _select_week_workouts(
     placeholder uids so the schedule can still be inspected and later matched
     to real workouts.
     """
-    slots = _WEEK_SLOTS_RECOVERY if is_recovery else _WEEK_SLOTS_NORMAL
+    slots = _build_week_slots(
+        is_recovery=is_recovery,
+        preferred_long_run_day=preferred_long_run_day,
+        max_sessions=max_sessions,
+        include_recovery=include_recovery,
+    )
 
     # Build a lookup of library workouts by type
     by_type: dict[str, list[dict]] = {}
@@ -387,16 +406,76 @@ def _select_week_workouts(
 
         result.append((day_name, uid, notes))
 
-    # Insert recovery run after Sunday long run if enabled and not a recovery week
-    if include_recovery and not is_recovery:
+    # Insert recovery run after the long run if enabled and not a recovery week.
+    if include_recovery and not is_recovery and (max_sessions is None or len(result) < max_sessions):
         rec_candidates = [
             w for w in by_type.get("Recovery", [])
             if w["uid"] not in used_uids
         ]
         rec_uid = rec_candidates[0]["uid"] if rec_candidates else _FALLBACK_UID.format(role="recovery")
-        result.append(("Mon+1", rec_uid, "recovery:post-long"))
+        long_day = next((day for day, _, note in result if note.startswith("long:")), "Sun")
+        result.append((f"{long_day}+1", rec_uid, "recovery:post-long"))
 
     return result
+
+
+_VALID_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _normalize_day(day_name: str) -> str:
+    cleaned = (day_name or "Sun").strip().title()[:3]
+    return cleaned if cleaned in _VALID_DAYS else "Sun"
+
+
+def _build_week_slots(
+    *,
+    is_recovery: bool,
+    preferred_long_run_day: str,
+    max_sessions: int | None,
+    include_recovery: bool,
+) -> list[tuple[str, str]]:
+    slots = list(_WEEK_SLOTS_RECOVERY if is_recovery else _WEEK_SLOTS_NORMAL)
+
+    long_role = "long_short" if is_recovery else "long"
+    preferred_day = _normalize_day(preferred_long_run_day)
+
+    long_idx = next((idx for idx, (_, role) in enumerate(slots) if role == long_role), None)
+    preferred_idx = next((idx for idx, (day, _) in enumerate(slots) if day == preferred_day), None)
+
+    if long_idx is not None:
+        if preferred_idx is not None and preferred_idx != long_idx:
+            long_day, long_role_name = slots[long_idx]
+            pref_day, pref_role = slots[preferred_idx]
+            slots[long_idx] = (pref_day, long_role_name)
+            slots[preferred_idx] = (long_day, pref_role)
+        else:
+            _, role_name = slots[long_idx]
+            slots[long_idx] = (preferred_day, role_name)
+
+    if max_sessions is not None:
+        max_sessions = max(1, max_sessions)
+        drop_priority = [
+            ("Sat", "foundation"),
+            ("Fri", "foundation"),
+            ("Wed", "foundation"),
+            ("Tue", "foundation"),
+            ("Thu", "foundation"),
+            ("Mon", "foundation"),
+            ("Wed", "quality_light"),
+            ("Mon", "recovery"),
+        ]
+        while len(slots) > max_sessions:
+            removed = False
+            for candidate in drop_priority:
+                if candidate in slots:
+                    slots.remove(candidate)
+                    removed = True
+                    break
+            if not removed:
+                slots = slots[:max_sessions]
+                break
+
+    return slots
 
 
 _NAME_TYPE_RULES: list[tuple[str, str]] = [

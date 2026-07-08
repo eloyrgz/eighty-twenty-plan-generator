@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from plan_generator.plan_engine import _resolve_workout_type, _select_week_workouts
+from plan_generator.plan_engine import _build_week_slots, _resolve_workout_type, _select_week_workouts
 
 
 class PlanEngineTests(unittest.TestCase):
@@ -29,6 +29,8 @@ class PlanEngineTests(unittest.TestCase):
             is_recovery=False,
             max_long_run_h=4.0,
             include_recovery=True,
+            preferred_long_run_day="Sun",
+            max_sessions=None,
         )
 
         by_day = {day: (uid, notes) for day, uid, notes in workouts}
@@ -37,8 +39,30 @@ class PlanEngineTests(unittest.TestCase):
         self.assertEqual(by_day["Sun"][0], "end-1")
         self.assertTrue(by_day["Sun"][1].startswith("long:"))
         self.assertNotIn("placeholder:long", [uid for _, uid, _ in workouts])
-        self.assertIn("Mon+1", by_day)
-        self.assertEqual(by_day["Mon+1"][0], "rec-1")
+        self.assertIn("Sun+1", by_day)
+        self.assertEqual(by_day["Sun+1"][0], "rec-1")
+
+    def test_build_week_slots_moves_long_run_to_preferred_day(self) -> None:
+        slots = _build_week_slots(
+            is_recovery=False,
+            preferred_long_run_day="Sat",
+            max_sessions=None,
+            include_recovery=True,
+        )
+
+        self.assertIn(("Sat", "long"), slots)
+        self.assertNotIn(("Sun", "long"), slots)
+
+    def test_build_week_slots_respects_max_sessions(self) -> None:
+        slots = _build_week_slots(
+            is_recovery=False,
+            preferred_long_run_day="Sun",
+            max_sessions=5,
+            include_recovery=True,
+        )
+
+        self.assertEqual(len(slots), 5)
+        self.assertIn(("Sun", "long"), slots)
 
 
 if __name__ == "__main__":

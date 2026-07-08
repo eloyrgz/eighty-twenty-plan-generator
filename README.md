@@ -53,6 +53,12 @@ make generate BLUEPRINT_ID=4 LABEL="Eloy 2027 Ultra 50K" HOURS=7.0 CTL=42
 make pipeline WORKOUT_ZIP=/path/to/workouts.zip PLAN_L1=/path/to/level1.json PLAN_L2=/path/to/level2.json
 ```
 
+Example athlete-specific generation constraints:
+
+```bash
+python -m plan_generator.cli generate-plan --blueprint 4 --label "Eloy 2027 Ultra 50K" --hours 7.0 --ctl 42 --long-run-day Sat --max-sessions 5
+```
+
 ### Phase 1: Build Workout Library
 
 Initialize schema:

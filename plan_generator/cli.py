@@ -346,6 +346,8 @@ def _cmd_generate_plan(args: argparse.Namespace) -> None:
             current_ctl=args.ctl,
             max_long_run_h=args.max_long_run,
             include_recovery=args.recovery if args.recovery is not None else None,
+            preferred_long_run_day=args.long_run_day,
+            max_sessions=args.max_sessions,
             race_distance_km=args.distance,
         )
     finally:
@@ -413,6 +415,9 @@ def _build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--ctl", type=float, default=0.0, help="Current CTL / fitness baseline (default: 0)")
     gen.add_argument("--max-long-run", type=float, default=4.0, dest="max_long_run", help="Cap on longest run in hours (default: 4.0)")
     gen.add_argument("--distance", type=float, default=50.0, help="Race distance in km (default: 50)")
+    gen.add_argument("--long-run-day", default="Sun", choices=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+                     help="Preferred long-run day (default: Sun)")
+    gen.add_argument("--max-sessions", type=int, help="Maximum scheduled workouts per week")
     gen.add_argument("--recovery", type=lambda x: x.lower() == "true", default=None, metavar="true|false",
                      help="Force recovery runs on/off (default: auto based on --hours)")
     gen.add_argument("--verbose", action="store_true", help="Print week-by-week summary")
