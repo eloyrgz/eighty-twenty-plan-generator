@@ -59,6 +59,12 @@ Example athlete-specific generation constraints:
 python -m plan_generator.cli generate-plan --blueprint 4 --label "Eloy 2027 Ultra 50K" --hours 7.0 --ctl 42 --long-run-day Sat --max-sessions 5
 ```
 
+Keep specific days free of scheduled workouts:
+
+```bash
+python -m plan_generator.cli generate-plan --blueprint 4 --label "Eloy 2027 Ultra 50K" --long-run-day Sat --max-sessions 5 --off-day Wed --off-day Fri
+```
+
 ### Phase 1: Build Workout Library
 
 Initialize schema:

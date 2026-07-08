@@ -31,6 +31,7 @@ class PlanEngineTests(unittest.TestCase):
             include_recovery=True,
             preferred_long_run_day="Sun",
             max_sessions=None,
+            unavailable_days=None,
         )
 
         by_day = {day: (uid, notes) for day, uid, notes in workouts}
@@ -48,6 +49,7 @@ class PlanEngineTests(unittest.TestCase):
             preferred_long_run_day="Sat",
             max_sessions=None,
             include_recovery=True,
+            unavailable_days=None,
         )
 
         self.assertIn(("Sat", "long"), slots)
@@ -59,10 +61,36 @@ class PlanEngineTests(unittest.TestCase):
             preferred_long_run_day="Sun",
             max_sessions=5,
             include_recovery=True,
+            unavailable_days=None,
         )
 
         self.assertEqual(len(slots), 5)
         self.assertIn(("Sun", "long"), slots)
+
+    def test_build_week_slots_removes_unavailable_days(self) -> None:
+        slots = _build_week_slots(
+            is_recovery=False,
+            preferred_long_run_day="Sun",
+            max_sessions=None,
+            include_recovery=True,
+            unavailable_days=["Wed", "Fri"],
+        )
+
+        self.assertNotIn(("Wed", "foundation"), slots)
+        self.assertNotIn(("Fri", "foundation"), slots)
+        self.assertIn(("Sun", "long"), slots)
+
+    def test_build_week_slots_falls_back_when_preferred_long_day_unavailable(self) -> None:
+        slots = _build_week_slots(
+            is_recovery=False,
+            preferred_long_run_day="Sun",
+            max_sessions=None,
+            include_recovery=True,
+            unavailable_days=["Sun"],
+        )
+
+        self.assertNotIn(("Sun", "long"), slots)
+        self.assertIn(("Sat", "long"), slots)
 
 
 if __name__ == "__main__":

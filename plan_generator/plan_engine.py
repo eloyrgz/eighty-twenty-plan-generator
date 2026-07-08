@@ -48,11 +48,14 @@ def generate_plan(
     include_recovery: bool | None = None,
     preferred_long_run_day: str = "Sun",
     max_sessions: int | None = None,
+    unavailable_days: list[str] | None = None,
     race_distance_km: float = 50.0,
 ) -> dict:
     # Auto-decide recovery runs if caller didn't override
     if include_recovery is None:
         include_recovery = target_hours >= 6.0
+
+    unavailable_days = [_normalize_day(day) for day in (unavailable_days or [])]
 
     # Load source weekly templates
     templates = _load_templates(db, schema, blueprint_id)
@@ -82,6 +85,7 @@ def generate_plan(
         constraints={
             "preferred_long_run_day": preferred_long_run_day,
             "max_sessions": max_sessions,
+            "unavailable_days": unavailable_days,
             "include_recovery": include_recovery,
             "current_ctl": current_ctl,
         },
@@ -106,6 +110,7 @@ def generate_plan(
             include_recovery=include_recovery,
             preferred_long_run_day=preferred_long_run_day,
             max_sessions=max_sessions,
+            unavailable_days=unavailable_days,
         )
 
         for day_name, workout_uid, notes in workouts:
@@ -327,6 +332,7 @@ def _select_week_workouts(
     include_recovery: bool,
     preferred_long_run_day: str,
     max_sessions: int | None,
+    unavailable_days: list[str] | None,
 ) -> list[tuple[str, str, str]]:
     """
     Returns list of (day_name, workout_uid, notes) for one training week.
@@ -339,6 +345,7 @@ def _select_week_workouts(
         preferred_long_run_day=preferred_long_run_day,
         max_sessions=max_sessions,
         include_recovery=include_recovery,
+        unavailable_days=unavailable_days,
     )
 
     # Build a lookup of library workouts by type
@@ -414,7 +421,9 @@ def _select_week_workouts(
         ]
         rec_uid = rec_candidates[0]["uid"] if rec_candidates else _FALLBACK_UID.format(role="recovery")
         long_day = next((day for day, _, note in result if note.startswith("long:")), "Sun")
-        result.append((f"{long_day}+1", rec_uid, "recovery:post-long"))
+        next_day = _next_day_name(long_day)
+        if next_day not in set(unavailable_days or []):
+            result.append((f"{long_day}+1", rec_uid, "recovery:post-long"))
 
     return result
 
@@ -427,17 +436,37 @@ def _normalize_day(day_name: str) -> str:
     return cleaned if cleaned in _VALID_DAYS else "Sun"
 
 
+def _next_day_name(day_name: str) -> str:
+    base = day_name.split("+", 1)[0]
+    current = _normalize_day(base)
+    idx = _VALID_DAYS.index(current)
+    return _VALID_DAYS[(idx + 1) % len(_VALID_DAYS)]
+
+
+def _choose_long_run_day(preferred_long_run_day: str, unavailable_days: set[str]) -> str:
+    preferred = _normalize_day(preferred_long_run_day)
+    if preferred not in unavailable_days:
+        return preferred
+
+    for candidate in ("Sun", "Sat", "Fri", "Mon", "Thu", "Wed", "Tue"):
+        if candidate not in unavailable_days:
+            return candidate
+    return "Sun"
+
+
 def _build_week_slots(
     *,
     is_recovery: bool,
     preferred_long_run_day: str,
     max_sessions: int | None,
     include_recovery: bool,
+    unavailable_days: list[str] | None,
 ) -> list[tuple[str, str]]:
     slots = list(_WEEK_SLOTS_RECOVERY if is_recovery else _WEEK_SLOTS_NORMAL)
 
     long_role = "long_short" if is_recovery else "long"
-    preferred_day = _normalize_day(preferred_long_run_day)
+    unavailable = {_normalize_day(day) for day in (unavailable_days or [])}
+    preferred_day = _choose_long_run_day(preferred_long_run_day, unavailable)
 
     long_idx = next((idx for idx, (_, role) in enumerate(slots) if role == long_role), None)
     preferred_idx = next((idx for idx, (day, _) in enumerate(slots) if day == preferred_day), None)
@@ -451,6 +480,8 @@ def _build_week_slots(
         else:
             _, role_name = slots[long_idx]
             slots[long_idx] = (preferred_day, role_name)
+
+    slots = [(day, role) for day, role in slots if day not in unavailable]
 
     if max_sessions is not None:
         max_sessions = max(1, max_sessions)
