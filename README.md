@@ -91,6 +91,12 @@ Export a generated plan instance to JSON:
 python -m plan_generator.cli export-plan-json --instance-id 2 --output exports/plan_instance_2.json
 ```
 
+Include workouts grouped by week in the JSON payload:
+
+```bash
+python -m plan_generator.cli export-plan-json --instance-id 2 --grouped --output exports/plan_instance_2_grouped.json
+```
+
 Export a generated plan instance to CSV:
 
 ```bash

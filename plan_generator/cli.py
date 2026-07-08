@@ -213,6 +213,20 @@ def _cmd_export_plan_json(args: argparse.Namespace) -> None:
     if 'inst' not in locals():
         return
 
+    workouts = [
+        {
+            "week_number": r[0],
+            "day_name": r[1],
+            "workout_uid": r[2],
+            "notes": r[3],
+            "workout_name": r[4],
+            "workout_type": r[5],
+            "duration_minutes": float(r[6]) if r[6] is not None else None,
+            "intensity": r[7],
+        }
+        for r in workout_rows
+    ]
+
     payload = {
         "plan_instance_id": inst[0],
         "athlete_label": inst[1],
@@ -220,20 +234,17 @@ def _cmd_export_plan_json(args: argparse.Namespace) -> None:
         "available_weeks": inst[3],
         "target_weekly_hours": float(inst[4]) if inst[4] is not None else None,
         "created_at": str(inst[5]),
-        "workouts": [
-            {
-                "week_number": r[0],
-                "day_name": r[1],
-                "workout_uid": r[2],
-                "notes": r[3],
-                "workout_name": r[4],
-                "workout_type": r[5],
-                "duration_minutes": float(r[6]) if r[6] is not None else None,
-                "intensity": r[7],
-            }
-            for r in workout_rows
-        ],
+        "workouts": workouts,
     }
+
+    if args.grouped:
+        weeks: dict[int, list[dict]] = {}
+        for workout in workouts:
+            weeks.setdefault(workout["week_number"], []).append(workout)
+        payload["weeks"] = [
+            {"week_number": week_number, "workouts": items}
+            for week_number, items in sorted(weeks.items())
+        ]
 
     if args.output:
         output_path = Path(args.output).expanduser().resolve()
@@ -380,6 +391,7 @@ def _build_parser() -> argparse.ArgumentParser:
     export_plan_json = subparsers.add_parser("export-plan-json", help="Export a generated plan instance to JSON")
     export_plan_json.add_argument("--instance-id", type=int, help="Plan instance ID (default: latest instance)")
     export_plan_json.add_argument("--output", help="Destination JSON path (default: exports/plan_instance_<id>.json)")
+    export_plan_json.add_argument("--grouped", action="store_true", help="Include workouts grouped by week in a top-level weeks array")
     export_plan_json.set_defaults(func=_cmd_export_plan_json)
 
     export_plan_csv = subparsers.add_parser("export-plan-csv", help="Export a generated plan instance to CSV")

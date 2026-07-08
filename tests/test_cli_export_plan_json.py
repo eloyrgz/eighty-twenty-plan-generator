@@ -51,7 +51,7 @@ class ExportPlanJsonTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "plan.json"
-            args = argparse.Namespace(schema="plan_gen", instance_id=2, output=str(out))
+            args = argparse.Namespace(schema="plan_gen", instance_id=2, output=str(out), grouped=False)
             cli._cmd_export_plan_json(args)
 
             self.assertTrue(out.exists())
@@ -62,9 +62,25 @@ class ExportPlanJsonTests(unittest.TestCase):
 
     @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
     @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_json_grouped_includes_weeks(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "plan_grouped.json"
+            args = argparse.Namespace(schema="plan_gen", instance_id=2, output=str(out), grouped=True)
+            cli._cmd_export_plan_json(args)
+
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertIn("weeks", payload)
+            self.assertEqual(len(payload["weeks"]), 1)
+            self.assertEqual(payload["weeks"][0]["week_number"], 1)
+            self.assertEqual(len(payload["weeks"][0]["workouts"]), 2)
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
     def test_export_plan_json_handles_missing_instance(self, db_cls, _db_uri):
         db_cls.return_value = FakeDB()
-        args = argparse.Namespace(schema="plan_gen", instance_id=99, output=None)
+        args = argparse.Namespace(schema="plan_gen", instance_id=99, output=None, grouped=False)
 
         with patch("builtins.print") as mocked_print:
             cli._cmd_export_plan_json(args)
