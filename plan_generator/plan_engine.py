@@ -25,6 +25,7 @@ Returns: dict with plan_instance_id and week summary
 from __future__ import annotations
 
 import math
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -233,7 +234,7 @@ def _load_workout_library(db: "PlanGeneratorDB", schema: str) -> dict[str, dict]
         r[0]: {
             "uid": r[0],
             "name": r[1],
-            "type": r[2],
+            "type": _resolve_workout_type(r[1], r[2]),
             "duration_min": float(r[3]) if r[3] else None,
             "intensity": r[4],
             "purpose": r[5],
@@ -293,11 +294,11 @@ _WEEK_SLOTS_RECOVERY = [
 
 # Map roles to preferred workout types
 _ROLE_TYPE_PREFS: dict[str, list[str]] = {
-    "quality":       ["CV", "Tempo", "Progression", "Fartlek", "Over-Under/LI", "Fast Finish"],
-    "quality_light": ["Fartlek", "Fast Finish", "Progression Intervals"],
+    "quality":       ["CV", "Tempo", "Progression", "Fartlek", "Over-Under/LI", "Fast Finish", "Hills", "Threshold", "Intervals"],
+    "quality_light": ["Fartlek", "Fast Finish", "Progression Intervals", "Steady State", "Tempo", "CV"],
     "foundation":    ["Foundation"],
-    "long":          ["Long Run", "Depletion"],
-    "long_short":    ["Long Run"],
+    "long":          ["Long Run", "Depletion", "Endurance", "Foundation"],
+    "long_short":    ["Endurance", "Long Run", "Foundation"],
     "recovery":      ["Recovery"],
 }
 
@@ -327,11 +328,28 @@ def _select_week_workouts(
         t = w.get("type") or "Unknown"
         by_type.setdefault(t, []).append(w)
 
-    # Scale long run duration proportionally to target hours
+    # Scale long run duration proportionally to target hours.
     long_run_target_min = min(
         max_long_run_h * 60,
         max(60.0, target_hours * 60 * 0.35),  # long run ≈ 35% of weekly volume
     )
+    quality_target_min = max(35.0, target_hours * 60 * 0.14)
+    quality_light_target_min = max(25.0, target_hours * 60 * 0.10)
+    foundation_target_min = max(35.0, target_hours * 60 * 0.11)
+    recovery_target_min = max(20.0, target_hours * 60 * 0.08)
+
+    def role_target_minutes(role_name: str) -> float:
+        if role_name == "long":
+            return long_run_target_min
+        if role_name == "long_short":
+            return min(long_run_target_min * 0.7, 120.0)
+        if role_name == "quality":
+            return quality_target_min
+        if role_name == "quality_light":
+            return quality_light_target_min
+        if role_name == "recovery":
+            return recovery_target_min
+        return foundation_target_min
 
     result: list[tuple[str, str, str]] = []
     used_uids: set[str] = set()
@@ -346,11 +364,14 @@ def _select_week_workouts(
                 w for w in by_type.get(pref_type, [])
                 if w["uid"] not in used_uids
             ]
-            if role in ("long", "long_short") and candidates:
-                # Pick the candidate whose duration is closest to target
+            if candidates:
+                target_min = role_target_minutes(role)
+
+                # Pick the candidate whose duration is closest to role-specific target.
                 def dist(w: dict) -> float:
-                    d = w.get("duration_min") or 60.0
-                    return abs(d - long_run_target_min)
+                    d = w.get("duration_min") or target_min
+                    return abs(d - target_min)
+
                 candidates.sort(key=dist)
 
             if candidates:
@@ -376,3 +397,33 @@ def _select_week_workouts(
         result.append(("Mon+1", rec_uid, "recovery:post-long"))
 
     return result
+
+
+_NAME_TYPE_RULES: list[tuple[str, str]] = [
+    (r"\b(rre|recovery)\b", "Recovery"),
+    (r"\b(rf\d|rf0|rf2|foundation)\b", "Foundation"),
+    (r"\b(er\d|endurance|long\s*run|depletion)\b", "Endurance"),
+    (r"\b(rff|fast\s*finish)\b", "Fast Finish"),
+    (r"\b(rfr|fartlek)\b", "Fartlek"),
+    (r"\b(rpi|progression\s*intervals)\b", "Progression Intervals"),
+    (r"\b(rp\d|progression)\b", "Progression"),
+    (r"\b(rcv|critical\s*velocity|cv)\b", "CV"),
+    (r"\b(rhr|hill)\b", "Hills"),
+    (r"\b(rt\d|tempo)\b", "Tempo"),
+    (r"\b(rss|steady\s*state)\b", "Steady State"),
+    (r"\b(our|over\s*/?\s*under|lir)\b", "Over-Under/LI"),
+    (r"\b(rdi|descending)\b", "Descending-Int"),
+    (r"\b(rvi|variable)\b", "Variable-Int"),
+]
+
+
+def _resolve_workout_type(name: str | None, raw_type: str | None) -> str:
+    if raw_type and raw_type != "Unknown":
+        return raw_type
+
+    label = (name or "").lower()
+    for pattern, mapped in _NAME_TYPE_RULES:
+        if re.search(pattern, label):
+            return mapped
+
+    return raw_type or "Unknown"
