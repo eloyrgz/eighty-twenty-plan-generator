@@ -17,6 +17,48 @@ from .schema import ensure_schema
 from .workout_library import fetch_workout_library_rows, import_workouts_from_zip, summarize_workout_library
 
 
+def _load_plan_instance_rows(db: PlanGeneratorDB, schema: str, instance_id: int | None) -> tuple[tuple, list[tuple]]:
+    if instance_id is None:
+        instance_rows = db.fetchall(
+            f"""
+            SELECT id, athlete_label, race_distance_km,
+                   available_weeks, target_weekly_hours, created_at
+            FROM {schema}.plan_instances
+            ORDER BY id DESC
+            LIMIT 1
+            """
+        )
+    else:
+        instance_rows = db.fetchall(
+            f"""
+            SELECT id, athlete_label, race_distance_km,
+                   available_weeks, target_weekly_hours, created_at
+            FROM {schema}.plan_instances
+            WHERE id = %s
+            LIMIT 1
+            """,
+            (instance_id,),
+        )
+
+    if not instance_rows:
+        wanted = f"id={instance_id}" if instance_id is not None else "latest"
+        raise ValueError(f"no plan instance found for {wanted}")
+
+    inst = instance_rows[0]
+    workout_rows = db.fetchall(
+        f"""
+        SELECT w.week_number, w.day_name, w.workout_uid, w.notes,
+               l.workout_name, l.workout_type, l.duration_minutes, l.intensity
+        FROM {schema}.plan_instance_workouts w
+        LEFT JOIN {schema}.workout_library l ON l.workout_uid = w.workout_uid
+        WHERE w.plan_instance_id = %s
+        ORDER BY w.week_number, w.day_name
+        """,
+        (inst[0],),
+    )
+    return inst, workout_rows
+
+
 def _cmd_init_db(args: argparse.Namespace) -> None:
     db = PlanGeneratorDB(get_db_uri())
     try:
@@ -162,47 +204,14 @@ def _cmd_quality_report(args: argparse.Namespace) -> None:
 def _cmd_export_plan_json(args: argparse.Namespace) -> None:
     db = PlanGeneratorDB(get_db_uri())
     try:
-        if args.instance_id is None:
-            instance_rows = db.fetchall(
-                f"""
-                SELECT id, athlete_label, race_distance_km,
-                       available_weeks, target_weekly_hours, created_at
-                FROM {args.schema}.plan_instances
-                ORDER BY id DESC
-                LIMIT 1
-                """
-            )
-        else:
-            instance_rows = db.fetchall(
-                f"""
-                SELECT id, athlete_label, race_distance_km,
-                       available_weeks, target_weekly_hours, created_at
-                FROM {args.schema}.plan_instances
-                WHERE id = %s
-                LIMIT 1
-                """,
-                (args.instance_id,),
-            )
-
-        if not instance_rows:
-            wanted = f"id={args.instance_id}" if args.instance_id is not None else "latest"
-            print(f"EXPORT FAILED: no plan instance found for {wanted}")
-            return
-
-        inst = instance_rows[0]
-        workout_rows = db.fetchall(
-            f"""
-            SELECT w.week_number, w.day_name, w.workout_uid, w.notes,
-                   l.workout_name, l.workout_type, l.duration_minutes, l.intensity
-            FROM {args.schema}.plan_instance_workouts w
-            LEFT JOIN {args.schema}.workout_library l ON l.workout_uid = w.workout_uid
-            WHERE w.plan_instance_id = %s
-            ORDER BY w.week_number, w.day_name
-            """,
-            (inst[0],),
-        )
+        inst, workout_rows = _load_plan_instance_rows(db, args.schema, args.instance_id)
+    except ValueError as exc:
+        print(f"EXPORT FAILED: {exc}")
     finally:
         db.close()
+
+    if 'inst' not in locals():
+        return
 
     payload = {
         "plan_instance_id": inst[0],
@@ -234,6 +243,53 @@ def _cmd_export_plan_json(args: argparse.Namespace) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
+
+    print(f"EXPORTED: instance_id={inst[0]} workouts={len(workout_rows)} file={output_path}")
+
+
+def _cmd_export_plan_csv(args: argparse.Namespace) -> None:
+    db = PlanGeneratorDB(get_db_uri())
+    try:
+        inst, workout_rows = _load_plan_instance_rows(db, args.schema, args.instance_id)
+    except ValueError as exc:
+        print(f"EXPORT FAILED: {exc}")
+        return
+    finally:
+        db.close()
+
+    if args.output:
+        output_path = Path(args.output).expanduser().resolve()
+    else:
+        output_path = Path(f"exports/plan_instance_{inst[0]}.csv").resolve()
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "plan_instance_id",
+            "athlete_label",
+            "week_number",
+            "day_name",
+            "workout_uid",
+            "workout_name",
+            "workout_type",
+            "duration_minutes",
+            "intensity",
+            "notes",
+        ])
+        for row in workout_rows:
+            writer.writerow([
+                inst[0],
+                inst[1],
+                row[0],
+                row[1],
+                row[2],
+                row[4],
+                row[5],
+                float(row[6]) if row[6] is not None else None,
+                row[7],
+                row[3],
+            ])
 
     print(f"EXPORTED: instance_id={inst[0]} workouts={len(workout_rows)} file={output_path}")
 
@@ -325,6 +381,11 @@ def _build_parser() -> argparse.ArgumentParser:
     export_plan_json.add_argument("--instance-id", type=int, help="Plan instance ID (default: latest instance)")
     export_plan_json.add_argument("--output", help="Destination JSON path (default: exports/plan_instance_<id>.json)")
     export_plan_json.set_defaults(func=_cmd_export_plan_json)
+
+    export_plan_csv = subparsers.add_parser("export-plan-csv", help="Export a generated plan instance to CSV")
+    export_plan_csv.add_argument("--instance-id", type=int, help="Plan instance ID (default: latest instance)")
+    export_plan_csv.add_argument("--output", help="Destination CSV path (default: exports/plan_instance_<id>.csv)")
+    export_plan_csv.set_defaults(func=_cmd_export_plan_csv)
 
     analyze_plan = subparsers.add_parser("analyze-plan", help="Analyze a source 80/20 plan to learn weekly templates")
     analyze_plan.add_argument("--plan", required=True, help="Path to source plan file (CSV format)")

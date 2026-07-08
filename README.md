@@ -76,6 +76,12 @@ Export a generated plan instance to JSON:
 python -m plan_generator.cli export-plan-json --instance-id 2 --output exports/plan_instance_2.json
 ```
 
+Export a generated plan instance to CSV:
+
+```bash
+python -m plan_generator.cli export-plan-csv --instance-id 2 --output exports/plan_instance_2.csv
+```
+
 If `--instance-id` is omitted, the latest generated plan instance is exported.
 
 ### Phase 2: Analyze Source Plans

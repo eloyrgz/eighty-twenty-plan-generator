@@ -73,6 +73,22 @@ class ExportPlanJsonTests(unittest.TestCase):
 
     @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
     @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_csv_writes_rows(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "plan.csv"
+            args = argparse.Namespace(schema="plan_gen", instance_id=2, output=str(out))
+            cli._cmd_export_plan_csv(args)
+
+            self.assertTrue(out.exists())
+            lines = out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("plan_instance_id,athlete_label,week_number,day_name", lines[0])
+            self.assertIn("uid-1", lines[1])
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
     def test_quality_report_exports_unknown_rows(self, db_cls, _db_uri):
         db_cls.return_value = FakeDB()
 
