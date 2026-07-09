@@ -36,7 +36,7 @@ TYPE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(rf\d+|foundation)\b", re.IGNORECASE), "Foundation"),
     (re.compile(r"\b(er\d+|rl\d+|rlms|rlff\d+|rld\d+|endurance|long\s*run|depletion)\b", re.IGNORECASE), "Endurance"),
     (re.compile(r"\b(ran\d+|anaerobic\s*intervals?)\b", re.IGNORECASE), "Intervals"),
-    (re.compile(r"\b(rae\d+|accelerations?|aerobic\s*intervals?)\b", re.IGNORECASE), "Intervals"),
+    (re.compile(r"\b(ra\d+|rae\d+|accelerations?|aerobic\s*intervals?)\b", re.IGNORECASE), "Intervals"),
     (re.compile(r"\b(rsp\d+|rlsp\d+|speed\s*play|vo2max\s*/?\s*speed)\b", re.IGNORECASE), "Variable-Int"),
     (re.compile(r"\b(rff\d+|fast\s*finish)\b", re.IGNORECASE), "Fast Finish"),
     (re.compile(r"\b(rfr\d+|fartlek)\b", re.IGNORECASE), "Fartlek"),
@@ -188,6 +188,10 @@ def _stable_uid(source_zip: str, source_file: str, workout_name: str) -> str:
     return f"WK-{stem}-{digest}" if stem else f"WK-{digest}"
 
 
+_FIT_DURATION_MIN_SEC: float = 60.0        # 1 min — discard obvious noise
+_FIT_DURATION_MAX_SEC: float = 36_000.0   # 10 h — safe ceiling for ultras
+
+
 def _to_seconds(value: object) -> float | None:
     if isinstance(value, (int, float)):
         return float(value)
@@ -196,6 +200,29 @@ def _to_seconds(value: object) -> float | None:
             return float(value.total_seconds())
         except Exception:
             return None
+    return None
+
+
+def _fit_duration_plausible(seconds: float) -> bool:
+    """Return True when *seconds* is within the realistic range for a training workout."""
+    return _FIT_DURATION_MIN_SEC <= seconds <= _FIT_DURATION_MAX_SEC
+
+
+def _step_duration_to_seconds(raw_value: object) -> float | None:
+    """Decode a workout_step duration_value to seconds.
+
+    Per the FIT SDK, when ``duration_type=time`` the raw uint32 is in
+    milliseconds.  fitparse returns the field without scale conversion, so we
+    always divide by 1000.  If fitparse has already resolved it to a timedelta
+    we delegate to ``total_seconds()`` instead.
+    """
+    if hasattr(raw_value, "total_seconds"):
+        try:
+            return float(raw_value.total_seconds())
+        except Exception:
+            return None
+    if isinstance(raw_value, (int, float)):
+        return float(raw_value) / 1000.0  # ms → s
     return None
 
 
@@ -212,7 +239,17 @@ def _fit_message_values(msg: object) -> dict[str, object]:
 
 
 def _extract_fit_metadata(raw: bytes) -> dict[str, object]:
-    """Best-effort FIT metadata extraction. Falls back silently on parse errors."""
+    """Best-effort FIT metadata extraction. Falls back silently on parse errors.
+
+    Fallback order (all FIT-derived — no filename/code heuristics):
+    1. ``session`` total_timer_time / total_elapsed_time
+    2. ``lap``     total_timer_time aggregated
+    3. ``workout_step`` duration_type=time (raw ms → seconds)
+    4. ``record``  timestamp span (first→last)
+
+    Values outside ``[_FIT_DURATION_MIN_SEC, _FIT_DURATION_MAX_SEC]`` are
+    discarded to avoid propagating sensor noise or placeholder zeros.
+    """
     try:
         from fitparse import FitFile
     except Exception:
@@ -223,33 +260,63 @@ def _extract_fit_metadata(raw: bytes) -> dict[str, object]:
         duration_seconds: float | None = None
         sport: str | None = None
 
+        # --- Priority 1: session messages (completed-activity FIT files) --------
         for msg in fit_file.get_messages("session"):
             values = _fit_message_values(msg)
-
             for key in ("total_timer_time", "total_elapsed_time"):
                 sec = _to_seconds(values.get(key))
-                if sec and sec > 0:
+                if sec and _fit_duration_plausible(sec):
                     duration_seconds = max(duration_seconds or 0.0, sec)
-
             if not sport and values.get("sport"):
-                sport = str(values.get("sport"))
+                sport = str(values["sport"])
 
+        # --- Priority 2: lap aggregation (activity files missing full session) --
         if duration_seconds is None:
-            total = 0.0
-            found = False
+            lap_total = 0.0
+            found_laps = False
+            for msg in fit_file.get_messages("lap"):
+                values = _fit_message_values(msg)
+                sec = _to_seconds(values.get("total_timer_time"))
+                if sec and sec > 0:
+                    lap_total += sec
+                    found_laps = True
+            if found_laps and _fit_duration_plausible(lap_total):
+                duration_seconds = lap_total
+
+        # --- Priority 3: workout_step (workout-template FIT files) ---------------
+        if duration_seconds is None:
+            step_total = 0.0
+            found_steps = False
             for msg in fit_file.get_messages("workout_step"):
                 values = _fit_message_values(msg)
-                duration_type = str(values.get("duration_type") or "").lower()
-                raw_value = values.get("duration_value")
-                sec = _to_seconds(raw_value)
-                if duration_type == "time" and sec and sec > 0:
-                    # Some encodings store step time in milliseconds.
-                    if sec > 10000:
-                        sec = sec / 1000.0
-                    total += sec
-                    found = True
-            if found:
-                duration_seconds = total
+                if str(values.get("duration_type") or "").lower() != "time":
+                    continue
+                sec = _step_duration_to_seconds(values.get("duration_value"))
+                if sec and sec > 0:
+                    step_total += sec
+                    found_steps = True
+            if found_steps and _fit_duration_plausible(step_total):
+                duration_seconds = step_total
+
+        # --- Priority 4: record timestamp span (last-resort for activity files) -
+        if duration_seconds is None:
+            timestamps: list[float] = []
+            for msg in fit_file.get_messages("record"):
+                values = _fit_message_values(msg)
+                ts = values.get("timestamp")
+                if ts is None:
+                    continue
+                if hasattr(ts, "timestamp"):   # datetime object
+                    try:
+                        timestamps.append(ts.timestamp())
+                    except Exception:
+                        pass
+                elif isinstance(ts, (int, float)):
+                    timestamps.append(float(ts))
+            if len(timestamps) >= 2:
+                span = max(timestamps) - min(timestamps)
+                if _fit_duration_plausible(span):
+                    duration_seconds = span
 
         return {
             "duration_minutes": round(duration_seconds / 60.0, 2) if duration_seconds else None,

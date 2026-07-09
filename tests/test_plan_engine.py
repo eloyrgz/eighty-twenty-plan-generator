@@ -92,6 +92,103 @@ class PlanEngineTests(unittest.TestCase):
         self.assertNotIn(("Sun", "long"), slots)
         self.assertIn(("Sat", "long"), slots)
 
+    # -----------------------------------------------------------------------
+    # Multi-constraint combination tests
+    # -----------------------------------------------------------------------
+
+    def test_max_sessions_plus_off_days_condenses_schedule(self) -> None:
+        """Verify that max_sessions and off_days combine to produce a tight schedule."""
+        slots = _build_week_slots(
+            is_recovery=False,
+            preferred_long_run_day="Sun",
+            max_sessions=4,  # Only 4 sessions allowed
+            include_recovery=True,
+            unavailable_days=["Wed", "Fri"],  # 2 off days
+        )
+
+        # With 4 sessions max and Wed+Fri unavailable, expect 4 or fewer slots
+        self.assertLessEqual(len(slots), 4)
+        # Verify Wed and Fri are excluded
+        self.assertNotIn(("Wed", "foundation"), slots)
+        self.assertNotIn(("Fri", "foundation"), slots)
+        # Long run should still be on preferred day if possible
+        self.assertIn(("Sun", "long"), slots)
+
+    def test_preferred_long_day_unavailable_cascades_correctly(self) -> None:
+        """Verify that when preferred_long_run_day is unavailable, fallback is used."""
+        slots = _build_week_slots(
+            is_recovery=False,
+            preferred_long_run_day="Sat",
+            max_sessions=None,
+            include_recovery=True,
+            unavailable_days=["Sat", "Fri"],
+        )
+
+        # Sat is unavailable (preferred), should fallback to next available
+        self.assertNotIn(("Sat", "long"), slots)
+        self.assertNotIn(("Fri", "foundation"), slots)  # Fri is also unavailable
+        # Fallback should pick Sun or Thu or earlier
+        long_slots = [s for s in slots if s[1] == "long"]
+        self.assertEqual(len(long_slots), 1)
+        self.assertIn(long_slots[0][0], ("Sun", "Thu", "Mon"))
+
+    def test_max_sessions_prioritizes_quality_and_long_run(self) -> None:
+        """Verify that when reducing sessions, foundation days are dropped first."""
+        slots = _build_week_slots(
+            is_recovery=False,
+            preferred_long_run_day="Sun",
+            max_sessions=3,  # Very tight: 3 sessions only
+            include_recovery=True,
+            unavailable_days=None,
+        )
+
+        self.assertEqual(len(slots), 3)
+        # Long run and quality should be preserved
+        long_present = any(role == "long" for _, role in slots)
+        quality_present = any(role.startswith("quality") for _, role in slots)
+        self.assertTrue(long_present, "Long run should be preserved with max_sessions=3")
+        self.assertTrue(quality_present, "Quality session should be preserved with max_sessions=3")
+
+    def test_max_sessions_with_recovery_week(self) -> None:
+        """Verify recovery weeks respect max_sessions."""
+        slots = _build_week_slots(
+            is_recovery=True,  # Recovery week template
+            preferred_long_run_day="Sun",
+            max_sessions=3,
+            include_recovery=False,
+            unavailable_days=None,
+        )
+
+        # Recovery week has fewer baseline slots; max_sessions should further limit
+        self.assertLessEqual(len(slots), 3)
+        # Should still have a long_short run
+        long_short_present = any(role == "long_short" for _, role in slots)
+        self.assertTrue(long_short_present, "Long short run should be in recovery week")
+
+    def test_three_constraints_combined(self) -> None:
+        """Extreme test: preferred_day unavailable + off_days + max_sessions."""
+        slots = _build_week_slots(
+            is_recovery=False,
+            preferred_long_run_day="Sat",  # Preferred day
+            max_sessions=4,  # 4 sessions max
+            include_recovery=True,
+            unavailable_days=["Sat", "Wed"],  # Sat (preferred) is off; Wed is off
+        )
+
+        # Constraints:
+        # - Wed and Sat unavailable (2 days out)
+        # - Max 4 sessions
+        # - Preferred long day is unavailable, must fallback
+        self.assertLessEqual(len(slots), 4)
+        self.assertNotIn(("Sat", "long"), slots)
+        self.assertNotIn(("Wed", "foundation"), slots)
+
+        # Long run should be on a fallback day
+        long_slots = [s for s in slots if s[1] == "long"]
+        self.assertEqual(len(long_slots), 1)
+        self.assertNotEqual(long_slots[0][0], "Sat")
+        self.assertNotEqual(long_slots[0][0], "Wed")
+
 
 if __name__ == "__main__":
     unittest.main()

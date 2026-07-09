@@ -7,6 +7,7 @@ Generates a personalised Ultra 50K training plan by:
 3. Selecting the best matching workout from the workout_library for each slot
 4. Inserting recovery runs after high-load days when target_weekly_hours >= 6h
 5. Storing the result in plan_instances / plan_instance_workouts
+6. Validating the plan against multiple quality checks
 
 Inputs (via generate_plan()):
     db              PlanGeneratorDB
@@ -20,7 +21,7 @@ Inputs (via generate_plan()):
     include_recovery bool — force recovery run after long/high-load day
     race_distance_km float — target race distance (default 50)
 
-Returns: dict with plan_instance_id and week summary
+Returns: dict with plan_instance_id, week summary, and validation results
 """
 from __future__ import annotations
 
@@ -31,6 +32,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .db import PlanGeneratorDB
+
+from .plan_validator import validate_plan
 
 # ---------------------------------------------------------------------------
 # Public entry point
@@ -132,6 +135,9 @@ def generate_plan(
             "workout_ids": [w[1] for w in workouts],
         })
 
+    # Validate the generated plan
+    validation = validate_plan(db, schema, instance_id)
+
     return {
         "status": "ok",
         "plan_instance_id": instance_id,
@@ -139,6 +145,7 @@ def generate_plan(
         "weeks_generated": len(week_summaries),
         "skip_base_weeks": skip_weeks,
         "summary": week_summaries,
+        "validation": validation.to_dict(),
     }
 
 
