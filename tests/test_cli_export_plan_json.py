@@ -37,6 +37,12 @@ class FakeDB:
                 (1, "Tue", "uid-2", "foundation:Foundation", "RF 2", "Foundation", 40.0, "Low"),
             ]
 
+        if "FROM plan_gen.workout_library" in sql:
+            return [
+                ("uid-1", "RCV 1", "workouts_from_levels.zip", "workouts/026_rcv001.txt", "VO2max", "Z2, Z4", 65.0, "Warm up 10 min\n6x3 min Z4\nCool down 10 min"),
+                ("uid-2", "RF 2", "workouts_from_levels.zip", "workouts/101_rf2.txt", "Aerobic", "Z1-Z2", 40.0, "Easy run 40 min"),
+            ]
+
         return []
 
     def close(self):
@@ -105,6 +111,87 @@ class ExportPlanJsonTests(unittest.TestCase):
 
     @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
     @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_ics_writes_calendar(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "plan.ics"
+            args = argparse.Namespace(
+                schema="plan_gen",
+                instance_id=2,
+                start_date="2026-07-13",
+                workout_text_zip=None,
+                workout_library_csv=None,
+                output=str(out),
+            )
+            cli._cmd_export_plan_ics(args)
+
+            self.assertTrue(out.exists())
+            text = out.read_text(encoding="utf-8")
+            self.assertIn("BEGIN:VCALENDAR", text)
+            self.assertIn("SUMMARY:RCV 1", text)
+            self.assertIn("DTSTART;VALUE=DATE:20260713", text)
+            self.assertIn("DTSTART;VALUE=DATE:20260714", text)
+            self.assertIn("Prescription:\\nWarm up 10 min\\n6x3 min Z4", text)
+            self.assertIn("Purpose: VO2max", text)
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_ics_falls_back_to_code_match_for_prescription(self, db_cls, _db_uri):
+        class FallbackDB(FakeDB):
+            def fetchall(self, sql, params=None):
+                if "FROM plan_gen.plan_instance_workouts" in sql:
+                    return [
+                        (1, "Mon", "uid-fit", "quality:CV", "Running Critical Velocity.zip::RCV005 Critical Velocity Run", "CV", None, "Moderate-High"),
+                    ]
+                if "FROM plan_gen.workout_library" in sql:
+                    return [
+                        ("uid-fit", "Running Critical Velocity.zip::RCV005 Critical Velocity Run", "workouts.zip", "Running_Critical_Velocity.zip::RCV005.fit", "VO2max", None, None, ""),
+                        ("uid-text", "RCV005 Critical Velocity Run", "workouts_from_levels.zip", "workouts/026_rcv005_critical_velocity_run.txt", "VO2max", "Z2, Z4", 65.0, "WU 10 min\nMain 6x3 min Z4\nCD 10 min"),
+                    ]
+                return super().fetchall(sql, params)
+
+        db_cls.return_value = FallbackDB()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "plan_fallback.ics"
+            args = argparse.Namespace(
+                schema="plan_gen",
+                instance_id=2,
+                start_date="2026-07-13",
+                workout_text_zip=None,
+                workout_library_csv=None,
+                output=str(out),
+            )
+            cli._cmd_export_plan_ics(args)
+
+            text = out.read_text(encoding="utf-8")
+            self.assertIn("SUMMARY:Running Critical Velocity.zip::RCV005 Critical Velocity Run", text)
+            self.assertIn("Prescription:\\nWU 10 min\\nMain 6x3 min Z4", text)
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_ics_defaults_start_date_from_created_week(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "plan_default_start.ics"
+            args = argparse.Namespace(
+                schema="plan_gen",
+                instance_id=2,
+                start_date=None,
+                workout_text_zip=None,
+                workout_library_csv=None,
+                output=str(out),
+            )
+            cli._cmd_export_plan_ics(args)
+
+            text = out.read_text(encoding="utf-8")
+            # created_at is 2026-07-08 (Wednesday), so default week start is Monday 2026-07-06.
+            self.assertIn("DTSTART;VALUE=DATE:20260706", text)
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
     def test_quality_report_exports_unknown_rows(self, db_cls, _db_uri):
         db_cls.return_value = FakeDB()
 
@@ -121,6 +208,24 @@ class ExportPlanJsonTests(unittest.TestCase):
             mocked_print.assert_any_call("Total workouts: 10")
             mocked_print.assert_any_call("Unknown workouts: 3")
             mocked_print.assert_any_call("Top unknown prefixes:")
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_workout_files_handles_missing_fit_zip(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+        args = argparse.Namespace(
+            schema="plan_gen",
+            instance_id=2,
+            start_date="2026-07-13",
+            workout_fit_zip="/tmp/does-not-exist.zip",
+            workout_library_csv=None,
+            output_dir=None,
+        )
+
+        with patch("builtins.print") as mocked_print:
+            cli._cmd_export_plan_workout_files(args)
+
+        mocked_print.assert_any_call("EXPORT FAILED: workout FIT ZIP not found: /tmp/does-not-exist.zip")
 
 
 if __name__ == "__main__":

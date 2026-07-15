@@ -115,6 +115,41 @@ Export a generated plan instance to CSV:
 python -m plan_generator.cli export-plan-csv --instance-id 2 --output exports/plan_instance_2.csv
 ```
 
+Export a generated plan instance to iCalendar (Intervals.icu-friendly calendar import):
+
+```bash
+python -m plan_generator.cli export-plan-ics --instance-id 2 --start-date 2026-07-13 --output exports/plan_instance_2.ics
+```
+
+If `--start-date` is omitted, week 1 starts on the Monday of the plan instance `created_at` week.
+
+To enrich event descriptions with workout details and text prescriptions:
+
+```bash
+python -m plan_generator.cli export-plan-ics \
+	--instance-id 2 \
+	--start-date 2026-07-13 \
+	--workout-library-csv exports/workout_library.csv \
+	--workout-text-zip data/workouts_from_levels.zip \
+	--output exports/plan_instance_2.ics
+```
+
+Export fully structured FIT workout objects plus a dated schedule manifest:
+
+```bash
+python -m plan_generator.cli export-plan-workout-files \
+	--instance-id 2 \
+	--start-date 2026-07-13 \
+	--workout-fit-zip /path/to/workouts.zip \
+	--workout-library-csv exports/workout_library.csv \
+	--output-dir exports/plan_instance_2_workout_files
+```
+
+This creates:
+- `workouts/*.fit` — unique structured workout objects suitable for device/workout-library import.
+- `schedule_manifest.csv` — date-by-date mapping of plan sessions to workout files.
+- `missing_workouts.csv` — any sessions that could not be resolved to a FIT source.
+
 If `--instance-id` is omitted, the latest generated plan instance is exported.
 
 ### Phase 2: Analyze Source Plans
