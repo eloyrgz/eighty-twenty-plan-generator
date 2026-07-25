@@ -209,12 +209,11 @@ def _fit_duration_plausible(seconds: float) -> bool:
 
 
 def _step_duration_to_seconds(raw_value: object) -> float | None:
-    """Decode a workout_step duration_value to seconds.
+    """Decode a workout_step ``duration_time`` value to seconds.
 
-    Per the FIT SDK, when ``duration_type=time`` the raw uint32 is in
-    milliseconds.  fitparse returns the field without scale conversion, so we
-    always divide by 1000.  If fitparse has already resolved it to a timedelta
-    we delegate to ``total_seconds()`` instead.
+    fitparse already applies the FIT profile's scale factor (1000) for this
+    field, so the value it returns is already in seconds. If fitparse has
+    resolved it to a timedelta instead, delegate to ``total_seconds()``.
     """
     if hasattr(raw_value, "total_seconds"):
         try:
@@ -222,7 +221,7 @@ def _step_duration_to_seconds(raw_value: object) -> float | None:
         except Exception:
             return None
     if isinstance(raw_value, (int, float)):
-        return float(raw_value) / 1000.0  # ms → s
+        return float(raw_value)
     return None
 
 
@@ -291,7 +290,7 @@ def _extract_fit_metadata(raw: bytes) -> dict[str, object]:
                 values = _fit_message_values(msg)
                 if str(values.get("duration_type") or "").lower() != "time":
                     continue
-                sec = _step_duration_to_seconds(values.get("duration_value"))
+                sec = _step_duration_to_seconds(values.get("duration_time"))
                 if sec and sec > 0:
                     step_total += sec
                     found_steps = True

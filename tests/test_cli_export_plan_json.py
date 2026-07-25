@@ -227,6 +227,83 @@ class ExportPlanJsonTests(unittest.TestCase):
 
         mocked_print.assert_any_call("EXPORT FAILED: workout FIT ZIP not found: /tmp/does-not-exist.zip")
 
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_link_manifest_writes_mapping(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mapping = Path(tmp) / "mapping.csv"
+            mapping.write_text(
+                "workout_uid,workout_code,workout_name,intervals_workout_id,intervals_workout_url\n"
+                "uid-1,,,111,https://intervals.icu/workout/111\n"
+                ",RF2,,222,https://intervals.icu/workout/222\n",
+                encoding="utf-8",
+            )
+
+            out = Path(tmp) / "link_manifest.csv"
+            unmatched = Path(tmp) / "unmatched.csv"
+            args = argparse.Namespace(
+                schema="plan_gen",
+                instance_id=2,
+                start_date="2026-07-13",
+                mapping_csv=str(mapping),
+                output=str(out),
+                write_unmatched=True,
+                unmatched_output=str(unmatched),
+            )
+
+            cli._cmd_export_plan_link_manifest(args)
+
+            self.assertTrue(out.exists())
+            lines = out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("intervals_workout_id", lines[0])
+            self.assertIn(",111,https://intervals.icu/workout/111,workout_uid", lines[1])
+            self.assertIn(",222,https://intervals.icu/workout/222,workout_code", lines[2])
+            self.assertFalse(unmatched.exists())
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_plan_link_manifest_handles_missing_mapping_csv(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+        args = argparse.Namespace(
+            schema="plan_gen",
+            instance_id=2,
+            start_date="2026-07-13",
+            mapping_csv="/tmp/does-not-exist.csv",
+            output=None,
+            write_unmatched=False,
+            unmatched_output=None,
+        )
+
+        with patch("builtins.print") as mocked_print:
+            cli._cmd_export_plan_link_manifest(args)
+
+        mocked_print.assert_any_call("EXPORT FAILED: mapping CSV not found: /tmp/does-not-exist.csv")
+
+    @patch("plan_generator.cli.get_db_uri", return_value="postgres://ignored")
+    @patch("plan_generator.cli.PlanGeneratorDB")
+    def test_export_intervals_mapping_template_writes_unique_workouts(self, db_cls, _db_uri):
+        db_cls.return_value = FakeDB()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "intervals_map.csv"
+            args = argparse.Namespace(
+                schema="plan_gen",
+                instance_id=2,
+                output=str(out),
+            )
+
+            cli._cmd_export_intervals_mapping_template(args)
+
+            self.assertTrue(out.exists())
+            lines = out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("workout_uid,workout_code,workout_name", lines[0])
+            self.assertIn("uid-1,RCV1,RCV 1", lines[1])
+            self.assertIn("uid-2,RF2,RF 2", lines[2])
+
 
 if __name__ == "__main__":
     unittest.main()

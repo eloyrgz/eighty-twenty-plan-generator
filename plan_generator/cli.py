@@ -18,6 +18,7 @@ from .db import PlanGeneratorDB
 from .plan_analyzer import analyze_source_plan_csv, analyze_source_plan_json
 from .plan_engine import generate_plan
 from .schema import ensure_schema
+from .fit_repair import collect_fit_files, repair_fit_hr_targets_for_file, add_descriptions_to_fit_file
 from .workout_library import fetch_workout_library_rows, import_workouts_from_zip, summarize_workout_library
 
 
@@ -68,6 +69,20 @@ def _cmd_init_db(args: argparse.Namespace) -> None:
     try:
         ensure_schema(db, args.schema)
         print(f"OK: schema initialized: {args.schema}")
+    finally:
+        db.close()
+
+
+def _cmd_reset_db(args: argparse.Namespace) -> None:
+    if not args.yes:
+        print("REFUSED: pass --yes to confirm dropping and recreating the schema")
+        return
+
+    db = PlanGeneratorDB(get_db_uri())
+    try:
+        db.execute(f"DROP SCHEMA IF EXISTS {args.schema} CASCADE")
+        ensure_schema(db, args.schema)
+        print(f"OK: schema reset and initialized: {args.schema}")
     finally:
         db.close()
 
@@ -473,6 +488,42 @@ def _parse_day_name(day_name: str) -> tuple[str, int]:
     return base_day, extra_days
 
 
+def _compute_week_start_offsets(workout_rows: list[tuple]) -> dict[int, int]:
+    """Compute the day offset (from the plan's start_date) at which each week begins.
+
+    A week normally spans 7 calendar days, but some weeks include an extra
+    "overflow" day (e.g. a post-long-run recovery session encoded as day_name
+    "Sun+1", the 8th day of that week). If every week were assumed to be a
+    fixed 7-day block, that extra day would land on the exact same calendar
+    date as the following week's first day. To avoid that collision, any week
+    using an extra day pushes the start of every subsequent week forward by
+    the corresponding number of days.
+    """
+    week_extra_days: dict[int, int] = {}
+    for week_number, day_name, *_rest in workout_rows:
+        _, extra_days = _parse_day_name(day_name)
+        week_num = int(week_number)
+        week_extra_days[week_num] = max(extra_days, week_extra_days.get(week_num, 0))
+
+    week_start_offsets: dict[int, int] = {}
+    cumulative_offset = 0
+    for week_num in sorted(week_extra_days):
+        week_start_offsets[week_num] = cumulative_offset
+        cumulative_offset += 7 + week_extra_days[week_num]
+    return week_start_offsets
+
+
+def _event_date_for_row(
+    start_date: date,
+    week_start_offsets: dict[int, int],
+    week_number: int,
+    day_name: str,
+) -> date:
+    base_day, extra_days = _parse_day_name(day_name)
+    day_offset = week_start_offsets[int(week_number)] + _DAY_TO_INDEX[base_day] + extra_days
+    return start_date + timedelta(days=day_offset)
+
+
 def _resolve_start_date(raw_start_date: str | None, created_at_value: object) -> date:
     if raw_start_date:
         return date.fromisoformat(raw_start_date)
@@ -480,6 +531,380 @@ def _resolve_start_date(raw_start_date: str | None, created_at_value: object) ->
     created_raw = str(created_at_value)
     created_date = datetime.fromisoformat(created_raw).date()
     return created_date - timedelta(days=created_date.weekday())
+
+
+def _normalize_name_key(value: str | None) -> str:
+    text = (value or "").strip().lower()
+    text = re.sub(r"\s+", " ", text)
+    return text
+
+
+def _load_intervals_mapping_csv(mapping_csv_path: Path) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+    by_uid: dict[str, dict] = {}
+    by_code: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+
+    with mapping_csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            intervals_workout_id = (row.get("intervals_workout_id") or "").strip()
+            intervals_workout_url = (row.get("intervals_workout_url") or "").strip()
+            if not intervals_workout_id and not intervals_workout_url:
+                continue
+
+            item = {
+                "intervals_workout_id": intervals_workout_id,
+                "intervals_workout_url": intervals_workout_url,
+            }
+
+            workout_uid = (row.get("workout_uid") or "").strip()
+            workout_code = _normalize_workout_code((row.get("workout_code") or "").strip())
+            workout_name_key = _normalize_name_key(row.get("workout_name"))
+
+            if workout_uid and workout_uid not in by_uid:
+                by_uid[workout_uid] = item
+            if workout_code and workout_code not in by_code:
+                by_code[workout_code] = item
+            if workout_name_key and workout_name_key not in by_name:
+                by_name[workout_name_key] = item
+
+    return by_uid, by_code, by_name
+
+
+def _cmd_export_plan_link_manifest(args: argparse.Namespace) -> None:
+    mapping_csv_path = Path(args.mapping_csv).expanduser().resolve()
+    if not mapping_csv_path.exists():
+        print(f"EXPORT FAILED: mapping CSV not found: {mapping_csv_path}")
+        return
+
+    db = PlanGeneratorDB(get_db_uri())
+    try:
+        inst, workout_rows = _load_plan_instance_rows(db, args.schema, args.instance_id)
+    except ValueError as exc:
+        print(f"EXPORT FAILED: {exc}")
+        return
+    finally:
+        db.close()
+
+    try:
+        start_date = _resolve_start_date(args.start_date, inst[5])
+    except ValueError as exc:
+        print(f"EXPORT FAILED: invalid --start-date ({exc})")
+        return
+
+    by_uid, by_code, by_name = _load_intervals_mapping_csv(mapping_csv_path)
+    week_start_offsets = _compute_week_start_offsets(workout_rows)
+
+    if args.output:
+        output_path = Path(args.output).expanduser().resolve()
+    else:
+        output_path = Path(f"exports/plan_instance_{inst[0]}_link_manifest.csv").resolve()
+
+    unmatched_output_path: Path | None = None
+    if args.unmatched_output:
+        unmatched_output_path = Path(args.unmatched_output).expanduser().resolve()
+    elif args.write_unmatched:
+        unmatched_output_path = output_path.with_name(output_path.stem + "_unmatched.csv")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if unmatched_output_path:
+        unmatched_output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    manifest_rows: list[list[str]] = []
+    unmatched_rows: list[list[str]] = []
+
+    for week_number, day_name, workout_uid, notes, workout_name, workout_type, duration_minutes, intensity in workout_rows:
+        event_date = _event_date_for_row(start_date, week_start_offsets, week_number, day_name)
+
+        resolved_name = str(workout_name or workout_uid)
+        code = _normalize_workout_code(
+            _extract_workout_code_loose(resolved_name)
+            or _extract_workout_code(resolved_name)
+            or _extract_workout_code(str(workout_uid))
+        )
+        name_key = _normalize_name_key(resolved_name)
+
+        mapping = by_uid.get(str(workout_uid))
+        matched_by = "workout_uid"
+        if mapping is None and code:
+            mapping = by_code.get(code)
+            matched_by = "workout_code"
+        if mapping is None and name_key:
+            mapping = by_name.get(name_key)
+            matched_by = "workout_name"
+
+        intervals_workout_id = (mapping or {}).get("intervals_workout_id", "")
+        intervals_workout_url = (mapping or {}).get("intervals_workout_url", "")
+
+        manifest_rows.append([
+            event_date.isoformat(),
+            str(week_number),
+            str(day_name),
+            str(workout_uid),
+            resolved_name,
+            code or "",
+            str(workout_type or ""),
+            str(intensity or ""),
+            str(duration_minutes) if duration_minutes is not None else "",
+            str(notes or ""),
+            intervals_workout_id,
+            intervals_workout_url,
+            matched_by if mapping else "",
+        ])
+
+        if not mapping:
+            unmatched_rows.append([
+                event_date.isoformat(),
+                str(week_number),
+                str(day_name),
+                str(workout_uid),
+                resolved_name,
+                code or "",
+                "no_mapping",
+            ])
+
+    with output_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "date",
+            "week_number",
+            "day_name",
+            "workout_uid",
+            "workout_name",
+            "workout_code",
+            "workout_type",
+            "intensity",
+            "duration_minutes",
+            "notes",
+            "intervals_workout_id",
+            "intervals_workout_url",
+            "matched_by",
+        ])
+        writer.writerows(manifest_rows)
+
+    if unmatched_output_path and unmatched_rows:
+        with unmatched_output_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                "date",
+                "week_number",
+                "day_name",
+                "workout_uid",
+                "workout_name",
+                "workout_code",
+                "reason",
+            ])
+            writer.writerows(unmatched_rows)
+
+    print(
+        f"EXPORTED: instance_id={inst[0]} scheduled={len(manifest_rows)} "
+        f"matched={len(manifest_rows) - len(unmatched_rows)} unmatched={len(unmatched_rows)} file={output_path}"
+    )
+
+
+def _plan_event_external_id(instance_id: int, row: dict) -> str:
+    return f"plan-{instance_id}-{row['workout_uid']}-w{row['week_number']}-{row['day_name']}"
+
+
+def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
+    from .intervals_client import IntervalsAPIError, create_events_bulk, delete_events_bulk, get_api_key, get_athlete_id, get_workout
+
+    manifest_path = Path(args.manifest_csv).expanduser().resolve()
+    if not manifest_path.exists():
+        print(f"IMPORT FAILED: manifest CSV not found: {manifest_path}")
+        return
+
+    api_key = get_api_key()
+    athlete_id = get_athlete_id()
+    if not api_key or not athlete_id:
+        print(
+            "IMPORT FAILED: set INTERVALS_API_KEY and INTERVALS_ATHLETE_ID in .env "
+            "(see README for how to generate an API key in Intervals.icu Settings)."
+        )
+        return
+
+    with manifest_path.open(encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+
+    if not rows:
+        print(f"IMPORT FAILED: no rows in {manifest_path}")
+        return
+
+    usable_rows = [row for row in rows if (row.get("intervals_workout_id") or "").strip()]
+    skipped_count = len(rows) - len(usable_rows)
+
+    if args.undo:
+        external_ids = [_plan_event_external_id(args.instance_id, row) for row in usable_rows]
+        try:
+            delete_events_bulk(athlete_id, api_key, external_ids)
+        except IntervalsAPIError as exc:
+            print(f"UNDO FAILED: {exc}")
+            return
+        print(f"UNDO: requested deletion of {len(external_ids)} events (instance_id={args.instance_id})")
+        return
+
+    workout_cache: dict[str, dict] = {}
+    events: list[dict] = []
+    for row in usable_rows:
+        workout_id = row["intervals_workout_id"].strip()
+        if workout_id not in workout_cache:
+            try:
+                workout_cache[workout_id] = get_workout(athlete_id, api_key, workout_id)
+            except IntervalsAPIError as exc:
+                print(f"IMPORT WARNING: failed to fetch workout {workout_id}: {exc}")
+                continue
+        workout = workout_cache[workout_id]
+        events.append({
+            "start_date_local": f"{row['date']}T00:00:00",
+            "category": "WORKOUT",
+            "type": workout.get("type") or "Run",
+            "name": workout.get("name") or row.get("workout_name") or row.get("workout_code") or "Planned Workout",
+            "description": workout.get("description") or "",
+            "moving_time": workout.get("moving_time"),
+            "external_id": _plan_event_external_id(args.instance_id, row),
+        })
+
+    if not events:
+        print("IMPORT FAILED: no events to create (check the intervals_workout_id column is filled in)")
+        return
+
+    if not args.apply:
+        print(
+            f"DRY RUN: would create/update {len(events)} calendar events (instance_id={args.instance_id}); "
+            f"skipped {skipped_count} rows with no intervals_workout_id. Re-run with --apply to write them."
+        )
+        for event in events[:5]:
+            print(f"  {event['start_date_local'][:10]}  {event['name']}  ({event['type']}, {event['moving_time']}s)")
+        return
+
+    created = 0
+    batch_size = 50
+    try:
+        for start in range(0, len(events), batch_size):
+            batch = events[start:start + batch_size]
+            create_events_bulk(athlete_id, api_key, batch, upsert=True, update_plan_applied=False)
+            created += len(batch)
+    except IntervalsAPIError as exc:
+        print(f"IMPORT FAILED after {created}/{len(events)} events: {exc}")
+        return
+
+    print(
+        f"IMPORTED: created/updated {created} calendar events on Intervals.icu (instance_id={args.instance_id}); "
+        f"skipped {skipped_count} rows with no intervals_workout_id."
+    )
+    print(
+        f"To undo: python -m plan_generator.cli import-plan-to-intervals --instance-id {args.instance_id} "
+        f"--manifest-csv {manifest_path} --undo"
+    )
+
+
+def _build_intervals_lookup(remote_workouts: list[dict]) -> dict[str, dict]:
+    """Index Intervals.icu workouts by normalized code and by exact name.
+
+    Keys are upper-cased so callers can look up with `_normalize_workout_code`
+    output or a raw workout name and get a case-insensitive match.
+    """
+    by_code: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+    for workout in remote_workouts:
+        remote_name = str(workout.get("name") or "").strip()
+        if not remote_name:
+            continue
+        by_name.setdefault(remote_name.upper(), workout)
+        code = _normalize_workout_code(_extract_workout_code_loose(remote_name) or _extract_workout_code(remote_name))
+        if code:
+            by_code.setdefault(code.upper(), workout)
+    return {"by_code": by_code, "by_name": by_name}
+
+
+def _cmd_export_intervals_mapping_template(args: argparse.Namespace) -> None:
+    db = PlanGeneratorDB(get_db_uri())
+    try:
+        inst, workout_rows = _load_plan_instance_rows(db, args.schema, args.instance_id)
+    except ValueError as exc:
+        print(f"EXPORT FAILED: {exc}")
+        return
+    finally:
+        db.close()
+
+    if args.output:
+        output_path = Path(args.output).expanduser().resolve()
+    else:
+        output_path = Path("exports/intervals_workout_map.csv").resolve()
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    unique_by_uid: dict[str, tuple[str, str]] = {}
+    for _, _, workout_uid, _, workout_name, _, _, _ in workout_rows:
+        uid = str(workout_uid)
+        if uid in unique_by_uid:
+            continue
+        resolved_name = str(workout_name or uid)
+        code = _normalize_workout_code(
+            _extract_workout_code_loose(resolved_name)
+            or _extract_workout_code(resolved_name)
+            or _extract_workout_code(uid)
+        ) or ""
+        unique_by_uid[uid] = (code, resolved_name)
+
+    lookup: dict[str, dict] = {"by_code": {}, "by_name": {}}
+    matched_count = 0
+    if getattr(args, "auto_match", False):
+        from .intervals_client import IntervalsAPIError, get_api_key, get_athlete_id, list_workouts
+
+        api_key = get_api_key()
+        athlete_id = get_athlete_id()
+        if not api_key or not athlete_id:
+            print(
+                "AUTO-MATCH SKIPPED: set INTERVALS_API_KEY and INTERVALS_ATHLETE_ID in .env "
+                "(see README for how to generate an API key in Intervals.icu Settings)."
+            )
+        else:
+            try:
+                remote_workouts = list_workouts(athlete_id, api_key)
+            except IntervalsAPIError as exc:
+                print(f"AUTO-MATCH FAILED: {exc}")
+            else:
+                print(f"AUTO-MATCH: fetched {len(remote_workouts)} workouts from Intervals.icu library")
+                folder_id = getattr(args, "folder_id", None)
+                if folder_id:
+                    remote_workouts = [w for w in remote_workouts if str(w.get("folder_id")) == str(folder_id)]
+                    print(f"AUTO-MATCH: restricted to folder_id={folder_id} ({len(remote_workouts)} workouts)")
+                lookup = _build_intervals_lookup(remote_workouts)
+
+    with output_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "workout_uid",
+            "workout_code",
+            "workout_name",
+            "intervals_workout_id",
+            "intervals_workout_url",
+        ])
+        for workout_uid, (workout_code, workout_name) in sorted(unique_by_uid.items(), key=lambda item: item[1][1]):
+            remote = None
+            if workout_code:
+                remote = lookup["by_code"].get(workout_code.upper())
+            if remote is None:
+                remote = lookup["by_name"].get(workout_name.upper())
+
+            intervals_id = ""
+            intervals_url = ""
+            if remote is not None:
+                remote_id = remote.get("id")
+                if remote_id is not None:
+                    intervals_id = str(remote_id)
+                    intervals_url = f"https://intervals.icu/workout/{remote_id}"
+                    matched_count += 1
+
+            writer.writerow([workout_uid, workout_code, workout_name, intervals_id, intervals_url])
+
+    if getattr(args, "auto_match", False) and (lookup["by_code"] or lookup["by_name"]):
+        print(f"AUTO-MATCH: matched {matched_count}/{len(unique_by_uid)} unique workouts")
+
+    print(
+        f"EXPORTED: instance_id={inst[0]} unique_workouts={len(unique_by_uid)} file={output_path}"
+    )
 
 
 def _build_ics_calendar(
@@ -493,11 +918,10 @@ def _build_ics_calendar(
 ) -> str:
     now_utc = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     events: list[tuple[date, str]] = []
+    week_start_offsets = _compute_week_start_offsets(workout_rows)
 
     for week_number, day_name, workout_uid, notes, workout_name, workout_type, duration_minutes, intensity in workout_rows:
-        base_day, extra_days = _parse_day_name(day_name)
-        day_offset = (int(week_number) - 1) * 7 + _DAY_TO_INDEX[base_day] + extra_days
-        event_date = start_date + timedelta(days=day_offset)
+        event_date = _event_date_for_row(start_date, week_start_offsets, week_number, day_name)
         event_end_date = event_date + timedelta(days=1)
 
         library_item = workout_details_by_uid.get(workout_uid) or {}
@@ -650,6 +1074,44 @@ def _read_nested_zip_member(outer_zip_path: Path, source_file: str) -> bytes:
                 nested.close()
 
 
+def _extract_workout_code_loose(text: str | None) -> str | None:
+    """Extract codes like RF24, RCV1, RRe12 from noisy names/filenames."""
+    value = (text or "").upper()
+    match = re.search(r"([A-Z]{2,4})\s*[-_ ]?\s*0*(\d{1,3})", value)
+    if not match:
+        return None
+    prefix, number = match.groups()
+    return f"{prefix}{int(number)}"
+
+
+def _index_fit_members_by_code(outer_zip_path: Path) -> dict[str, str]:
+    """Build a best-effort map of workout code -> source member path for .fit files."""
+    by_code: dict[str, str] = {}
+
+    def walk_zip(current_zip: zipfile.ZipFile, prefix: str = "") -> None:
+        for name in current_zip.namelist():
+            member_path = f"{prefix}{name}" if prefix else name
+            lower_name = name.lower()
+            if lower_name.endswith("/"):
+                continue
+            if lower_name.endswith(".zip"):
+                nested_bytes = current_zip.read(name)
+                with zipfile.ZipFile(io.BytesIO(nested_bytes), "r") as nested:
+                    walk_zip(nested, prefix=f"{member_path}::")
+                continue
+            if not lower_name.endswith(".fit"):
+                continue
+
+            code = _normalize_workout_code(_extract_workout_code_loose(Path(name).stem))
+            if code and code not in by_code:
+                by_code[code] = member_path
+
+    with zipfile.ZipFile(outer_zip_path, "r") as root_zip:
+        walk_zip(root_zip)
+
+    return by_code
+
+
 def _safe_slug(value: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9]+", "_", value).strip("_")
     return slug or "workout"
@@ -689,21 +1151,29 @@ def _cmd_export_plan_workout_files(args: argparse.Namespace) -> None:
     workout_files_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = output_dir / "schedule_manifest.csv"
     missing_path = output_dir / "missing_workouts.csv"
+    fit_source_by_code = _index_fit_members_by_code(fit_zip_path)
+    week_start_offsets = _compute_week_start_offsets(workout_rows)
 
     uid_to_file: dict[str, str] = {}
     missing_rows: list[list[str]] = []
     manifest_rows: list[list[str]] = []
 
     for week_number, day_name, workout_uid, notes, workout_name, workout_type, duration_minutes, intensity in workout_rows:
-        base_day, extra_days = _parse_day_name(day_name)
-        day_offset = (int(week_number) - 1) * 7 + _DAY_TO_INDEX[base_day] + extra_days
-        event_date = start_date + timedelta(days=day_offset)
+        event_date = _event_date_for_row(start_date, week_start_offsets, week_number, day_name)
 
         details = csv_details_by_uid.get(workout_uid, {})
         resolved_name = workout_name or details.get("workout_name") or workout_uid
         resolved_type = workout_type or details.get("workout_type") or ""
         resolved_intensity = intensity or details.get("intensity") or ""
         source_file = details.get("source_file") or ""
+        source_code = _normalize_workout_code(_extract_workout_code_loose(resolved_name or str(workout_uid)))
+
+        # If source_file points at non-FIT content, prefer code-based lookup in the FIT zip.
+        if source_file and not source_file.lower().endswith(".fit"):
+            source_file = fit_source_by_code.get(source_code or "", "")
+
+        if not source_file and source_code:
+            source_file = fit_source_by_code.get(source_code, "")
 
         exported_file_name = uid_to_file.get(workout_uid)
         if exported_file_name is None:
@@ -834,6 +1304,178 @@ def _cmd_generate_plan(args: argparse.Namespace) -> None:
             print(f"  Wk {wk['week']:>2} {wk['phase']:<22} {wk['target_hours']}h  {wk['workouts']} workouts{flag}")
 
 
+def _cmd_repair_fit_hr_targets(args: argparse.Namespace) -> None:
+    input_dir = Path(args.input_dir).expanduser().resolve()
+    if not input_dir.exists() or not input_dir.is_dir():
+        print(f"REPAIR FAILED: input directory not found: {input_dir}")
+        return
+
+    output_dir = Path(args.output_dir).expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    fit_files = collect_fit_files(input_dir)
+    if not fit_files:
+        print(f"REPAIR FAILED: no .fit files found under: {input_dir}")
+        return
+
+    changed_files = 0
+    changed_steps = 0
+    total_steps = 0
+    audits: list[list[str]] = []
+
+    for fit_file in fit_files:
+        relative = fit_file.relative_to(input_dir)
+        output_file = output_dir / relative
+        try:
+            file_changed_steps, file_audits = repair_fit_hr_targets_for_file(
+                fit_file,
+                output_file,
+                dry_run=args.dry_run,
+            )
+        except RuntimeError as exc:
+            print(f"REPAIR FAILED: {exc}")
+            return
+        except Exception as exc:
+            print(f"REPAIR FAILED: could not process {fit_file}: {exc}")
+            return
+
+        if file_changed_steps > 0:
+            changed_files += 1
+            changed_steps += file_changed_steps
+
+        total_steps += len(file_audits)
+        for row in file_audits:
+            audits.append([
+                row.file_name,
+                str(row.step_index),
+                row.step_name,
+                row.original_target_type,
+                row.original_hr_zone,
+                row.inferred_hr_zone,
+                row.action,
+            ])
+
+    if args.audit_csv:
+        audit_path = Path(args.audit_csv).expanduser().resolve()
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        with audit_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                "file_name",
+                "step_index",
+                "step_name",
+                "original_target_type",
+                "original_hr_zone",
+                "inferred_hr_zone",
+                "action",
+            ])
+            writer.writerows(audits)
+
+    mode = "DRY_RUN" if args.dry_run else "APPLIED"
+    print(
+        f"REPAIR {mode}: files={len(fit_files)} steps={total_steps} "
+        f"changed_files={changed_files} changed_steps={changed_steps} output_dir={output_dir}"
+    )
+
+
+def _load_workout_descriptions_csv(csv_path: Path) -> dict[str, str]:
+    """Load workout_code -> description mapping from CSV, case-insensitive keys."""
+    lookup: dict[str, str] = {}
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            code = (row.get("workout_code") or "").strip().upper()
+            description = (row.get("description") or "").strip()
+            if code and description:
+                lookup[code] = description
+    return lookup
+
+
+def _infer_fit_category_folder(workout_code: str) -> str:
+    """Return a deterministic folder label for a workout code."""
+    code = (workout_code or "").upper()
+
+    patterns: list[tuple[str, str]] = [
+        (r"^RRE\d+", "Running Recovery"),
+        (r"^RF\d+", "Running Foundation"),
+        (r"^ER\d+", "Endurance Run"),
+        (r"^RLFF\d+", "Running Long Fast Finish"),
+        (r"^RL(?:\d+|MS|SP\d+)", "Running Long"),
+        (r"^RFF\d+", "Running Fast Finish"),
+        (r"^RA(?:E\d+|N\d+|\d+)", "Running Intervals"),
+        (r"^RSI\d+", "Running Short Intervals"),
+        (r"^RLI\d+", "Running Lactate Intervals"),
+        (r"^RMI\d+", "Running Mixed Intervals"),
+        (r"^RSP\d+", "Running Speed Play"),
+        (r"^RHR\d+", "Running Hills"),
+        (r"^RC(?:V\d*|I\d+|L\d+)", "Running Critical Velocity"),
+        (r"^RT(?:A\d+|\d+)", "Running Tempo"),
+        (r"^RS\d+", "Running Strength"),
+    ]
+
+    for pattern, folder in patterns:
+        if re.match(pattern, code):
+            return folder
+
+    return "Running Uncategorized"
+
+
+def _cmd_add_fit_descriptions(args: argparse.Namespace) -> None:
+    input_dir = Path(args.input_dir).expanduser().resolve()
+    if not input_dir.exists() or not input_dir.is_dir():
+        print(f"FAILED: input directory not found: {input_dir}")
+        return
+
+    descriptions_csv_path = Path(args.descriptions_csv).expanduser().resolve()
+    if not descriptions_csv_path.exists():
+        print(f"FAILED: descriptions CSV not found: {descriptions_csv_path}")
+        return
+
+    output_dir = Path(args.output_dir).expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    descriptions = _load_workout_descriptions_csv(descriptions_csv_path)
+    fit_files = collect_fit_files(input_dir)
+
+    if not fit_files:
+        print(f"FAILED: no .fit files found under: {input_dir}")
+        return
+
+    enriched = 0
+    skipped = 0
+
+    for fit_file in fit_files:
+        code = fit_file.stem.upper()
+        description = descriptions.get(code)
+        category = _infer_fit_category_folder(code)
+        relative = fit_file.relative_to(input_dir)
+        canonical_name = f"{code}.FIT"
+        if args.group_by_category:
+            relative = Path(category) / canonical_name
+        else:
+            relative = relative.parent / canonical_name
+        output_file = output_dir / relative
+
+        if description is None:
+            skipped += 1
+            if args.verbose:
+                print(f"SKIP (no description): {fit_file.name}")
+            continue
+
+        try:
+            add_descriptions_to_fit_file(fit_file, output_file, description=description, category=category)
+            enriched += 1
+            if args.verbose:
+                print(f"ENRICHED: {fit_file.name} -> {description[:60]}")
+        except Exception as exc:
+            print(f"ERROR: {fit_file.name}: {exc}")
+            skipped += 1
+
+    print(
+        f"ADD-DESCRIPTIONS: files={len(fit_files)} enriched={enriched} skipped={skipped} output_dir={output_dir}"
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="80/20 Plan Generator CLI")
     parser.add_argument("--schema", default=get_plan_schema(), help="Target DB schema (default: PLAN_GEN_SCHEMA or plan_gen)")
@@ -842,6 +1484,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     init_db = subparsers.add_parser("init-db", help="Create plan generator DB schema and tables")
     init_db.set_defaults(func=_cmd_init_db)
+
+    reset_db = subparsers.add_parser("reset-db", help="Drop and recreate the plan generator DB schema")
+    reset_db.add_argument("--yes", action="store_true", help="Required confirmation to drop schema")
+    reset_db.set_defaults(func=_cmd_reset_db)
 
     import_workouts = subparsers.add_parser("import-workouts", help="Import workout metadata from one or more ZIP files")
     import_workouts.add_argument("--zip", nargs="+", required=True, help="Path(s) to source workout ZIP files")
@@ -894,6 +1540,54 @@ def _build_parser() -> argparse.ArgumentParser:
                                            help="Output directory (default: exports/plan_instance_<id>_workout_files)")
     export_plan_workout_files.set_defaults(func=_cmd_export_plan_workout_files)
 
+    export_plan_link_manifest = subparsers.add_parser(
+        "export-plan-link-manifest",
+        help="Export plan schedule mapped to preloaded Intervals.icu workout IDs/URLs",
+    )
+    export_plan_link_manifest.add_argument("--instance-id", type=int, help="Plan instance ID (default: latest instance)")
+    export_plan_link_manifest.add_argument("--start-date", help="Week-1 Monday in YYYY-MM-DD (default: Monday of plan created_at week)")
+    export_plan_link_manifest.add_argument("--mapping-csv", required=True,
+                                           help="CSV with workout_uid/workout_code/workout_name to intervals_workout_id/intervals_workout_url mapping")
+    export_plan_link_manifest.add_argument("--output",
+                                           help="Destination CSV path (default: exports/plan_instance_<id>_link_manifest.csv)")
+    export_plan_link_manifest.add_argument("--write-unmatched", action="store_true",
+                                           help="Also write unmatched rows to a sidecar CSV")
+    export_plan_link_manifest.add_argument("--unmatched-output",
+                                           help="Destination CSV path for unmatched rows")
+    export_plan_link_manifest.set_defaults(func=_cmd_export_plan_link_manifest)
+
+    import_plan_to_intervals = subparsers.add_parser(
+        "import-plan-to-intervals",
+        help="Create/update calendar events on Intervals.icu from a link manifest CSV",
+    )
+    import_plan_to_intervals.add_argument("--instance-id", type=int, required=True,
+                                          help="Plan instance ID (used to namespace event external_ids)")
+    import_plan_to_intervals.add_argument("--manifest-csv", required=True,
+                                          help="Link manifest CSV produced by export-plan-link-manifest")
+    import_plan_to_intervals.add_argument("--apply", action="store_true",
+                                          help="Actually write events to Intervals.icu (default is a dry run preview)")
+    import_plan_to_intervals.add_argument("--undo", action="store_true",
+                                          help="Delete previously imported events instead of creating them")
+    import_plan_to_intervals.set_defaults(func=_cmd_import_plan_to_intervals)
+
+    export_intervals_mapping_template = subparsers.add_parser(
+        "export-intervals-mapping-template",
+        help="Export a starter Intervals mapping CSV from planned workouts",
+    )
+    export_intervals_mapping_template.add_argument("--instance-id", type=int,
+                                                   help="Plan instance ID (default: latest instance)")
+    export_intervals_mapping_template.add_argument("--output",
+                                                   help="Destination CSV path (default: exports/intervals_workout_map.csv)")
+    export_intervals_mapping_template.add_argument("--auto-match", action="store_true",
+                                                   help="Auto-fill intervals_workout_id/url by matching against the "
+                                                        "athlete's Intervals.icu workout library via the API "
+                                                        "(requires INTERVALS_API_KEY and INTERVALS_ATHLETE_ID in .env)")
+    export_intervals_mapping_template.add_argument("--folder-id",
+                                                   help="Restrict --auto-match matching to workouts in this "
+                                                        "Intervals.icu folder_id (avoids collisions with duplicate "
+                                                        "codes/names in other folders)")
+    export_intervals_mapping_template.set_defaults(func=_cmd_export_intervals_mapping_template)
+
     analyze_plan = subparsers.add_parser("analyze-plan", help="Analyze a source 80/20 plan to learn weekly templates")
     analyze_plan.add_argument("--plan", required=True, help="Path to source plan file (CSV format)")
     analyze_plan.add_argument("--name", help="Plan name (default: filename stem)")
@@ -919,6 +1613,29 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="Force recovery runs on/off (default: auto based on --hours)")
     gen.add_argument("--verbose", action="store_true", help="Print week-by-week summary")
     gen.set_defaults(func=_cmd_generate_plan)
+
+    repair_fit = subparsers.add_parser(
+        "repair-fit-hr-targets",
+        help="Repair FIT workout_step HR targets to match step text zone labels",
+    )
+    repair_fit.add_argument("--input-dir", required=True, help="Directory containing original .fit files")
+    repair_fit.add_argument("--output-dir", required=True, help="Destination directory for repaired .fit files")
+    repair_fit.add_argument("--dry-run", action="store_true", help="Analyze only; do not write repaired FIT files")
+    repair_fit.add_argument("--audit-csv", help="Optional CSV path to write per-step audit rows")
+    repair_fit.set_defaults(func=_cmd_repair_fit_hr_targets)
+
+    add_desc = subparsers.add_parser(
+        "add-fit-descriptions",
+        help="Embed workout descriptions into FIT files from a descriptions CSV",
+    )
+    add_desc.add_argument("--input-dir", required=True, help="Directory containing .fit files to enrich")
+    add_desc.add_argument("--output-dir", required=True, help="Destination directory for enriched .fit files")
+    add_desc.add_argument("--descriptions-csv", default="data/workout_descriptions.csv",
+                          help="CSV with workout_code and description columns (default: data/workout_descriptions.csv)")
+    add_desc.add_argument("--group-by-category", action="store_true",
+                          help="Place enriched FIT files into category subfolders inferred from workout codes")
+    add_desc.add_argument("--verbose", action="store_true", help="Print per-file results")
+    add_desc.set_defaults(func=_cmd_add_fit_descriptions)
 
     return parser
 

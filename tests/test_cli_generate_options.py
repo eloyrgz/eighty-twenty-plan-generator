@@ -87,6 +87,80 @@ class GenerateOptionParsingTests(unittest.TestCase):
         self.assertEqual(args.workout_library_csv, "exports/workout_library.csv")
         self.assertEqual(args.output_dir, "exports/plan5_fit")
 
+    def test_reset_db_requires_yes_flag_parsing(self) -> None:
+        parser = _build_parser()
+        args = parser.parse_args(["reset-db", "--yes"])
+
+        self.assertTrue(args.yes)
+
+    def test_export_plan_link_manifest_parses_options(self) -> None:
+        parser = _build_parser()
+        args = parser.parse_args(
+            [
+                "export-plan-link-manifest",
+                "--instance-id", "5",
+                "--start-date", "2026-07-13",
+                "--mapping-csv", "exports/intervals_workout_map.csv",
+                "--output", "exports/plan_instance_5_link_manifest.csv",
+                "--write-unmatched",
+                "--unmatched-output", "exports/plan_instance_5_link_manifest_unmatched.csv",
+            ]
+        )
+
+        self.assertEqual(args.instance_id, 5)
+        self.assertEqual(args.start_date, "2026-07-13")
+        self.assertEqual(args.mapping_csv, "exports/intervals_workout_map.csv")
+        self.assertEqual(args.output, "exports/plan_instance_5_link_manifest.csv")
+        self.assertTrue(args.write_unmatched)
+        self.assertEqual(args.unmatched_output, "exports/plan_instance_5_link_manifest_unmatched.csv")
+
+    def test_export_intervals_mapping_template_parses_options(self) -> None:
+        parser = _build_parser()
+        args = parser.parse_args(
+            [
+                "export-intervals-mapping-template",
+                "--instance-id", "5",
+                "--output", "exports/intervals_workout_map.csv",
+            ]
+        )
+
+        self.assertEqual(args.instance_id, 5)
+        self.assertEqual(args.output, "exports/intervals_workout_map.csv")
+
+    def test_repair_fit_hr_targets_parses_options(self) -> None:
+        parser = _build_parser()
+        args = parser.parse_args(
+            [
+                "repair-fit-hr-targets",
+                "--input-dir", "exports/raw_fit",
+                "--output-dir", "exports/corrected_fit",
+                "--dry-run",
+                "--audit-csv", "exports/fit_hr_audit.csv",
+            ]
+        )
+
+        self.assertEqual(args.input_dir, "exports/raw_fit")
+        self.assertEqual(args.output_dir, "exports/corrected_fit")
+        self.assertTrue(args.dry_run)
+        self.assertEqual(args.audit_csv, "exports/fit_hr_audit.csv")
+
+    def test_add_fit_descriptions_parses_group_by_category(self) -> None:
+        parser = _build_parser()
+        args = parser.parse_args(
+            [
+                "add-fit-descriptions",
+                "--input-dir", "exports/corrected_fit",
+                "--output-dir", "exports/enriched_fit",
+                "--descriptions-csv", "data/workout_descriptions.csv",
+                "--group-by-category",
+            ]
+        )
+
+        self.assertEqual(args.input_dir, "exports/corrected_fit")
+        self.assertEqual(args.output_dir, "exports/enriched_fit")
+        self.assertEqual(args.descriptions_csv, "data/workout_descriptions.csv")
+        self.assertTrue(args.group_by_category)
+
 
 if __name__ == "__main__":
     unittest.main()

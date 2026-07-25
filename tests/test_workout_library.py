@@ -39,7 +39,7 @@ class _FakeFitFile:
     *messages* maps message-type string to a list of field-dicts, e.g.::
 
         {"session": [{"total_timer_time": 3600.0, "sport": "running"}],
-         "workout_step": [{"duration_type": "time", "duration_value": 1_800_000}]}
+         "workout_step": [{"duration_type": "time", "duration_time": 1800.0}]}
     """
     def __init__(self, messages: dict[str, list[dict]]) -> None:
         self._messages = messages
@@ -119,12 +119,13 @@ class FitDurationPlausibilityTests(unittest.TestCase):
 
 
 class StepDurationDecoderTests(unittest.TestCase):
-    def test_integer_ms_converted_to_seconds(self) -> None:
-        # 1 800 000 ms == 1800 s == 30 min
-        self.assertAlmostEqual(_step_duration_to_seconds(1_800_000), 1800.0)
+    def test_integer_seconds_passthrough(self) -> None:
+        # fitparse already applies the FIT profile's scale factor, so the
+        # value received here is already in seconds (30 min == 1800 s).
+        self.assertAlmostEqual(_step_duration_to_seconds(1800), 1800.0)
 
-    def test_float_ms_converted_to_seconds(self) -> None:
-        self.assertAlmostEqual(_step_duration_to_seconds(600_000.0), 600.0)
+    def test_float_seconds_passthrough(self) -> None:
+        self.assertAlmostEqual(_step_duration_to_seconds(600.0), 600.0)
 
     def test_timedelta_handled(self) -> None:
         td = datetime.timedelta(seconds=900)
@@ -178,11 +179,11 @@ class FitMetadataFallbackTests(unittest.TestCase):
 
     # -- Priority 3: workout_step (primary for workout-template FIT files) -----
 
-    def test_workout_step_ms_decoded(self) -> None:
-        # Two steps: 15 min (900 000 ms) + 30 min (1 800 000 ms) = 45 min
+    def test_workout_step_seconds_decoded(self) -> None:
+        # Two steps: 15 min (900 s) + 30 min (1800 s) = 45 min
         steps = [
-            {"duration_type": "time", "duration_value": 900_000},
-            {"duration_type": "time", "duration_value": 1_800_000},
+            {"duration_type": "time", "duration_time": 900.0},
+            {"duration_type": "time", "duration_time": 1800.0},
         ]
         with _patch_fitfile({"workout_step": steps}):
             meta = _extract_fit_metadata(b"fake")
@@ -191,15 +192,15 @@ class FitMetadataFallbackTests(unittest.TestCase):
     def test_workout_step_non_time_type_skipped(self) -> None:
         # distance-based step should be ignored
         steps = [
-            {"duration_type": "distance", "duration_value": 10_000},
-            {"duration_type": "time", "duration_value": 1_200_000},  # 20 min
+            {"duration_type": "distance", "duration_distance": 10_000},
+            {"duration_type": "time", "duration_time": 1200.0},  # 20 min
         ]
         with _patch_fitfile({"workout_step": steps}):
             meta = _extract_fit_metadata(b"fake")
         self.assertAlmostEqual(meta["duration_minutes"], 20.0)
 
     def test_session_takes_priority_over_workout_step(self) -> None:
-        steps = [{"duration_type": "time", "duration_value": 1_800_000}]  # 30 min
+        steps = [{"duration_type": "time", "duration_time": 1800.0}]  # 30 min
         session = [{"total_timer_time": 3_600.0}]  # 60 min
         with _patch_fitfile({"session": session, "workout_step": steps}):
             meta = _extract_fit_metadata(b"fake")
@@ -207,7 +208,7 @@ class FitMetadataFallbackTests(unittest.TestCase):
 
     def test_workout_step_implausible_total_discarded(self) -> None:
         # Step total > 10 h should be discarded
-        steps = [{"duration_type": "time", "duration_value": 40_000_000}]  # ~11 h
+        steps = [{"duration_type": "time", "duration_time": 40_000.0}]  # ~11 h
         with _patch_fitfile({"workout_step": steps}):
             meta = _extract_fit_metadata(b"fake")
         self.assertIsNone(meta["duration_minutes"])

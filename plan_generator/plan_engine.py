@@ -77,6 +77,15 @@ def generate_plan(
     # Load workout library
     library = _load_workout_library(db, schema)
 
+    # Tracks how many times each role has been assigned a workout so far,
+    # across ALL weeks. Used to rotate through the preferred workout types
+    # for a role (see _select_week_workouts) instead of always picking the
+    # first type in the preference list that happens to have library entries
+    # — without this, a role whose "ideal" first-choice types (e.g. "CV") are
+    # completely absent from the library will always fall through to the
+    # SAME next type (e.g. "Tempo") for every single week.
+    role_counters: dict[str, int] = {}
+
     # Create plan instance
     instance_id = _create_instance(
         db, schema,
@@ -114,6 +123,7 @@ def generate_plan(
             preferred_long_run_day=preferred_long_run_day,
             max_sessions=max_sessions,
             unavailable_days=unavailable_days,
+            role_counters=role_counters,
         )
 
         for day_name, workout_uid, notes in workouts:
@@ -298,14 +308,29 @@ def _create_instance(
 # Standard 80/20 week template: each entry is (day_name, role)
 # role determines which workout type to slot in
 _WEEK_SLOTS_NORMAL = [
-    ("Mon", "quality"),      # fast finish / fartlek / CV
-    ("Tue", "foundation"),
+    ("Mon", "recovery"),    # light recovery run (only when include_recovery); dropped
+                             # entirely otherwise -> true rest day. Matches the real
+                             # 8020 Endurance source plans: level1.json has ZERO Monday
+                             # workouts across all weeks (always rest), level2.json has
+                             # a 30min Recovery Run on Monday in most weeks and rest in
+                             # the remainder — Monday is NEVER a hard "quality" day. If
+                             # the athlete has an explicit rest day configured elsewhere
+                             # (via --off-day) that isn't Monday, `_build_week_slots`
+                             # downgrades this to "foundation" instead of doubling up on
+                             # easy days (see the unavailable-days handling below).
+    ("Tue", "quality"),      # CV / tempo / progression / fartlek / fast finish
     ("Wed", "foundation"),
-    ("Thu", "quality"),      # hills / tempo / progression
-    ("Fri", "foundation"),
+    ("Thu", "foundation"),
+    ("Fri", "quality"),      # hills / progression / descending / variable-intensity
     ("Sat", "foundation"),
     ("Sun", "long"),         # endurance run
 ]
+# NOTE: the source data (data/level1.json, data/level2.json) shows Tue and Fri
+# as the true hard/"quality" days each week (Thu is mostly Foundation), not Mon
+# and Thu as this template previously assumed. Both quality slots share the
+# same "quality" role/preference list (rather than a separate Fri-specific
+# role) to keep selection logic simple; duration-matching plus the used_uids
+# exclusion set already gives natural variety between the two sessions.
 
 _WEEK_SLOTS_RECOVERY = [
     ("Mon", "recovery"),
@@ -313,6 +338,11 @@ _WEEK_SLOTS_RECOVERY = [
     ("Wed", "quality_light"), # fartlek / fast finish (short)
     ("Thu", "foundation"),
     ("Fri", "foundation"),
+    ("Sat", "foundation"),   # matches real source data (data/level1.json): every
+                             # recovery/deload week (3,6,9,12,16,17,18) still has
+                             # a Saturday Foundation Run, just at reduced weekly
+                             # volume overall — Saturday was previously dropped
+                             # entirely here, leaving an unintended rest day gap.
     ("Sun", "long_short"),   # shorter endurance run
 ]
 
@@ -340,13 +370,22 @@ def _select_week_workouts(
     preferred_long_run_day: str,
     max_sessions: int | None,
     unavailable_days: list[str] | None,
+    role_counters: dict[str, int] | None = None,
 ) -> list[tuple[str, str, str]]:
     """
     Returns list of (day_name, workout_uid, notes) for one training week.
     Picks workouts from the library if available; otherwise uses role-based
     placeholder uids so the schedule can still be inspected and later matched
     to real workouts.
+
+    `role_counters` (optional, mutated in place) tracks how many times each
+    role has been assigned across the WHOLE plan (not just this week) so the
+    preferred-type rotation below can keep advancing week over week. Pass the
+    same dict across repeated calls (one per week) to get real type variety;
+    omit it (or pass a fresh dict) to always start the rotation from scratch.
     """
+    if role_counters is None:
+        role_counters = {}
     slots = _build_week_slots(
         is_recovery=is_recovery,
         preferred_long_run_day=preferred_long_run_day,
@@ -392,7 +431,22 @@ def _select_week_workouts(
         uid = None
         notes = ""
 
-        for pref_type in prefs:
+        # Rotate through whichever preferred types actually have entries in
+        # the library, instead of always trying `prefs` in its fixed
+        # priority order. Without this, a role whose "ideal" first-choice
+        # types (e.g. "CV", "Progression", "Fartlek") are entirely absent
+        # from the library would always fall through to the SAME next
+        # available type (e.g. "Tempo") for every single week, since the
+        # original loop stopped at the first type with any candidates.
+        available_types = [t for t in prefs if by_type.get(t)]
+        if available_types:
+            offset = role_counters.get(role, 0) % len(available_types)
+            ordered_types = available_types[offset:] + available_types[:offset]
+            role_counters[role] = role_counters.get(role, 0) + 1
+        else:
+            ordered_types = prefs
+
+        for pref_type in ordered_types:
             candidates = [
                 w for w in by_type.get(pref_type, [])
                 if w["uid"] not in used_uids
@@ -420,18 +474,6 @@ def _select_week_workouts(
 
         result.append((day_name, uid, notes))
 
-    # Insert recovery run after the long run if enabled and not a recovery week.
-    if include_recovery and not is_recovery and (max_sessions is None or len(result) < max_sessions):
-        rec_candidates = [
-            w for w in by_type.get("Recovery", [])
-            if w["uid"] not in used_uids
-        ]
-        rec_uid = rec_candidates[0]["uid"] if rec_candidates else _FALLBACK_UID.format(role="recovery")
-        long_day = next((day for day, _, note in result if note.startswith("long:")), "Sun")
-        next_day = _next_day_name(long_day)
-        if next_day not in set(unavailable_days or []):
-            result.append((f"{long_day}+1", rec_uid, "recovery:post-long"))
-
     return result
 
 
@@ -441,13 +483,6 @@ _VALID_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 def _normalize_day(day_name: str) -> str:
     cleaned = (day_name or "Sun").strip().title()[:3]
     return cleaned if cleaned in _VALID_DAYS else "Sun"
-
-
-def _next_day_name(day_name: str) -> str:
-    base = day_name.split("+", 1)[0]
-    current = _normalize_day(base)
-    idx = _VALID_DAYS.index(current)
-    return _VALID_DAYS[(idx + 1) % len(_VALID_DAYS)]
 
 
 def _choose_long_run_day(preferred_long_run_day: str, unavailable_days: set[str]) -> str:
@@ -475,6 +510,20 @@ def _build_week_slots(
     unavailable = {_normalize_day(day) for day in (unavailable_days or [])}
     preferred_day = _choose_long_run_day(preferred_long_run_day, unavailable)
 
+    # If the athlete has configured an explicit rest day elsewhere (via
+    # --off-day) that ISN'T Monday, Monday is no longer their true rest day —
+    # stop forcing the templated "recovery" role onto it (that would otherwise
+    # create a second easy day every week on top of their real configured
+    # rest day); treat Monday as a normal foundation day instead. If no
+    # explicit off-day is set, or Monday itself is one of them, Monday keeps
+    # its natural recovery role (dropped entirely in the latter case by the
+    # unavailable-day filter below).
+    if unavailable and "Mon" not in unavailable:
+        slots = [
+            (day, "foundation" if role == "recovery" else role)
+            for day, role in slots
+        ]
+
     long_idx = next((idx for idx, (_, role) in enumerate(slots) if role == long_role), None)
     preferred_idx = next((idx for idx, (day, _) in enumerate(slots) if day == preferred_day), None)
 
@@ -488,17 +537,20 @@ def _build_week_slots(
             _, role_name = slots[long_idx]
             slots[long_idx] = (preferred_day, role_name)
 
-    slots = [(day, role) for day, role in slots if day not in unavailable]
+    slots = [
+        (day, role) for day, role in slots
+        if day not in unavailable and not (role == "recovery" and not include_recovery)
+    ]
 
     if max_sessions is not None:
         max_sessions = max(1, max_sessions)
         drop_priority = [
             ("Sat", "foundation"),
-            ("Fri", "foundation"),
-            ("Wed", "foundation"),
-            ("Tue", "foundation"),
             ("Thu", "foundation"),
+            ("Wed", "foundation"),
             ("Mon", "foundation"),
+            ("Fri", "quality"),
+            ("Tue", "quality"),
             ("Wed", "quality_light"),
             ("Mon", "recovery"),
         ]

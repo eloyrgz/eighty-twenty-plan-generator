@@ -40,8 +40,9 @@ class PlanEngineTests(unittest.TestCase):
         self.assertEqual(by_day["Sun"][0], "end-1")
         self.assertTrue(by_day["Sun"][1].startswith("long:"))
         self.assertNotIn("placeholder:long", [uid for _, uid, _ in workouts])
-        self.assertIn("Sun+1", by_day)
-        self.assertEqual(by_day["Sun+1"][0], "rec-1")
+        self.assertIn("Mon", by_day)
+        self.assertEqual(by_day["Mon"][0], "rec-1")
+        self.assertTrue(by_day["Mon"][1].startswith("recovery:"))
 
     def test_build_week_slots_moves_long_run_to_preferred_day(self) -> None:
         slots = _build_week_slots(

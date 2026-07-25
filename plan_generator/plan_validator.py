@@ -108,13 +108,21 @@ def validate_plan(
         )
 
     # Parse instance and constraints
+    raw_constraints = instance_row[5]
+    if isinstance(raw_constraints, dict):
+        constraints = raw_constraints
+    elif raw_constraints:
+        constraints = json.loads(raw_constraints)
+    else:
+        constraints = {}
+
     instance = {
         "id": instance_row[0],
         "athlete_label": instance_row[1],
         "available_weeks": instance_row[2],
         "target_weekly_hours": float(instance_row[3]) if instance_row[3] else 5.7,
         "max_long_run_minutes": instance_row[4],
-        "constraints": json.loads(instance_row[5]) if instance_row[5] else {},
+        "constraints": constraints,
     }
 
     # Load workouts for this plan
