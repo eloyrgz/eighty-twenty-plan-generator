@@ -706,6 +706,27 @@ def _plan_event_external_id(instance_id: int, row: dict) -> str:
     return f"plan-{instance_id}-{row['workout_uid']}-w{row['week_number']}-{row['day_name']}"
 
 
+def _weekly_note_external_id(instance_id: int, week_number: int) -> str:
+    return f"plan-{instance_id}-note-w{week_number}"
+
+
+def _load_weekly_notes_csv(path: Path) -> dict[int, dict[str, str]]:
+    """Load per-week goal/phase notes (e.g. data/weekly_notes.csv).
+
+    Expected columns: week_number, phase_name, note.
+    """
+    notes: dict[int, dict[str, str]] = {}
+    with path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for row in reader:
+            week_number = int(row["week_number"])
+            notes[week_number] = {
+                "phase_name": (row.get("phase_name") or "").strip(),
+                "note": (row.get("note") or "").strip(),
+            }
+    return notes
+
+
 def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
     from .intervals_client import IntervalsAPIError, create_events_bulk, delete_events_bulk, get_api_key, get_athlete_id, get_workout
 
@@ -733,8 +754,45 @@ def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
     usable_rows = [row for row in rows if (row.get("intervals_workout_id") or "").strip()]
     skipped_count = len(rows) - len(usable_rows)
 
+    # Earliest date seen per week, used to place one weekly-goal NOTE event
+    # at the start of each week (from every manifest row, not just matched
+    # ones, so a week still gets its note even if all its workouts are
+    # unmatched).
+    week_dates: dict[int, str] = {}
+    week_day_names: dict[int, str] = {}
+    for row in rows:
+        week_number = int(row["week_number"])
+        row_date = row["date"]
+        if week_number not in week_dates or row_date < week_dates[week_number]:
+            week_dates[week_number] = row_date
+            week_day_names[week_number] = row["day_name"]
+
+    # Weekly notes are always placed on that week's Monday (the start of the
+    # training week), regardless of which day happens to have the earliest
+    # scheduled workout (e.g. when Monday itself is an off-day with no
+    # workout row at all).
+    week_mondays: dict[int, str] = {}
+    for week_number, row_date in week_dates.items():
+        base_day, extra_days = _parse_day_name(week_day_names[week_number])
+        offset_within_week = _DAY_TO_INDEX[base_day] + extra_days
+        monday = date.fromisoformat(row_date) - timedelta(days=offset_within_week)
+        week_mondays[week_number] = monday.isoformat()
+
+    weekly_notes: dict[int, dict[str, str]] = {}
+    weekly_notes_path: Path | None = None
+    if args.weekly_notes_csv:
+        candidate_path = Path(args.weekly_notes_csv).expanduser().resolve()
+        if candidate_path.exists():
+            weekly_notes_path = candidate_path
+            weekly_notes = _load_weekly_notes_csv(candidate_path)
+        else:
+            print(f"IMPORT WARNING: weekly notes CSV not found, skipping weekly notes: {candidate_path}")
+
+    note_weeks = sorted(w for w in week_mondays if w in weekly_notes) if weekly_notes_path else []
+
     if args.undo:
         external_ids = [_plan_event_external_id(args.instance_id, row) for row in usable_rows]
+        external_ids += [_weekly_note_external_id(args.instance_id, w) for w in note_weeks]
         try:
             delete_events_bulk(athlete_id, api_key, external_ids)
         except IntervalsAPIError as exc:
@@ -764,32 +822,52 @@ def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
             "external_id": _plan_event_external_id(args.instance_id, row),
         })
 
-    if not events:
+    note_events: list[dict] = []
+    for week_number in note_weeks:
+        info = weekly_notes[week_number]
+        phase_name = info["phase_name"]
+        title = f"Week {week_number} - {phase_name}" if phase_name else f"Week {week_number}"
+        note_events.append({
+            "start_date_local": f"{week_mondays[week_number]}T00:00:00",
+            "category": "NOTE",
+            "name": title,
+            "description": info["note"],
+            "for_week": True,
+            "external_id": _weekly_note_external_id(args.instance_id, week_number),
+        })
+
+    if not events and not note_events:
         print("IMPORT FAILED: no events to create (check the intervals_workout_id column is filled in)")
         return
 
+    all_events = events + note_events
+
     if not args.apply:
         print(
-            f"DRY RUN: would create/update {len(events)} calendar events (instance_id={args.instance_id}); "
-            f"skipped {skipped_count} rows with no intervals_workout_id. Re-run with --apply to write them."
+            f"DRY RUN: would create/update {len(events)} workout events + {len(note_events)} weekly note events "
+            f"(instance_id={args.instance_id}); skipped {skipped_count} rows with no intervals_workout_id. "
+            f"Re-run with --apply to write them."
         )
         for event in events[:5]:
             print(f"  {event['start_date_local'][:10]}  {event['name']}  ({event['type']}, {event['moving_time']}s)")
+        for event in note_events[:5]:
+            print(f"  {event['start_date_local'][:10]}  {event['name']}  (NOTE)")
         return
 
     created = 0
     batch_size = 50
     try:
-        for start in range(0, len(events), batch_size):
-            batch = events[start:start + batch_size]
+        for start in range(0, len(all_events), batch_size):
+            batch = all_events[start:start + batch_size]
             create_events_bulk(athlete_id, api_key, batch, upsert=True, update_plan_applied=False)
             created += len(batch)
     except IntervalsAPIError as exc:
-        print(f"IMPORT FAILED after {created}/{len(events)} events: {exc}")
+        print(f"IMPORT FAILED after {created}/{len(all_events)} events: {exc}")
         return
 
     print(
-        f"IMPORTED: created/updated {created} calendar events on Intervals.icu (instance_id={args.instance_id}); "
+        f"IMPORTED: created/updated {created} calendar events on Intervals.icu (instance_id={args.instance_id}), "
+        f"including {len(note_events)} weekly note events; "
         f"skipped {skipped_count} rows with no intervals_workout_id."
     )
     print(
@@ -1568,6 +1646,10 @@ def _build_parser() -> argparse.ArgumentParser:
                                           help="Actually write events to Intervals.icu (default is a dry run preview)")
     import_plan_to_intervals.add_argument("--undo", action="store_true",
                                           help="Delete previously imported events instead of creating them")
+    import_plan_to_intervals.add_argument("--weekly-notes-csv", default="data/weekly_notes.csv",
+                                          help="CSV (week_number,phase_name,note) used to add one NOTE calendar "
+                                               "event per week with that week's phase/goal text (default: "
+                                               "data/weekly_notes.csv; pass '' to skip)")
     import_plan_to_intervals.set_defaults(func=_cmd_import_plan_to_intervals)
 
     export_intervals_mapping_template = subparsers.add_parser(

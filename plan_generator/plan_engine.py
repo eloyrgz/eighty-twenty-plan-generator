@@ -5,21 +5,31 @@ Generates a personalised Ultra 50K training plan by:
 1. Loading a source blueprint (L1 or L2) from the DB
 2. Scaling weekly hours and long-run targets to the athlete's inputs
 3. Selecting the best matching workout from the workout_library for each slot
-4. Inserting recovery runs after high-load days when target_weekly_hours >= 6h
+4. Including Monday's native recovery slot (a genuine light run, not a
+   synthetic extra day) whenever target_weekly_hours >= 6h, otherwise
+   dropping it entirely for a true rest day
 5. Storing the result in plan_instances / plan_instance_workouts
 6. Validating the plan against multiple quality checks
 
 Inputs (via generate_plan()):
-    db              PlanGeneratorDB
-    schema          str
-    blueprint_id    int  — which source blueprint to scale from (1=L1, 2=L2)
-    athlete_label   str  — free-text label, e.g. "Eloy 2027 race"
-    available_weeks int  — 10–22, defaults to 18
-    target_hours    float — avg weekly hours (3.5–12.0)
-    current_ctl     float — athlete's current CTL; used to skip base weeks
-    max_long_run_h  float — cap on longest run in hours (default 4.0)
-    include_recovery bool — force recovery run after long/high-load day
-    race_distance_km float — target race distance (default 50)
+    db                     PlanGeneratorDB
+    schema                 str
+    blueprint_id           int  — which source blueprint to scale from (1=L1, 2=L2)
+    athlete_label          str  — free-text label, e.g. "Eloy 2027 race"
+    available_weeks        int  — 10–22, defaults to 18
+    target_hours           float — avg weekly hours (3.5–12.0)
+    current_ctl            float — athlete's current CTL; used to skip base weeks
+    max_long_run_h          float — cap on longest run in hours (default 4.0)
+    include_recovery       bool — force Monday's recovery slot on/off; defaults
+                                  to auto (on when target_hours >= 6.0)
+    preferred_long_run_day str  — which day gets the "long" role (default "Sun")
+    max_sessions           int | None — cap on sessions/week, dropping the
+                                  lowest-priority slots first
+    unavailable_days       list[str] | None — days to drop entirely (e.g. a
+                                  real off-day); downgrades Monday's native
+                                  "recovery" role to "foundation" if the
+                                  configured off-day is a different day
+    race_distance_km       float — target race distance (default 50)
 
 Returns: dict with plan_instance_id, week summary, and validation results
 """
@@ -334,10 +344,17 @@ _WEEK_SLOTS_NORMAL = [
 
 _WEEK_SLOTS_RECOVERY = [
     ("Mon", "recovery"),
-    ("Tue", "foundation"),
-    ("Wed", "quality_light"), # fartlek / fast finish (short)
+    ("Tue", "quality"),      # matches real source data (data/level1.json): recovery
+                             # weeks (e.g. week 6) still keep Tue as a genuine quality
+                             # day (e.g. RFR43 Fartlek) — volume comes down via the
+                             # week's lower target_hours, not by demoting quality days
+                             # to Foundation. Previously "foundation" here caused
+                             # recovery weeks to have 4/6 Foundation slots instead of
+                             # the normal-week pattern of 3/6.
+    ("Wed", "foundation"),
     ("Thu", "foundation"),
-    ("Fri", "foundation"),
+    ("Fri", "quality"),      # matches source (e.g. week 6: RP21 Progression Run) —
+                             # previously "foundation" here, same over-Foundation issue.
     ("Sat", "foundation"),   # matches real source data (data/level1.json): every
                              # recovery/deload week (3,6,9,12,16,17,18) still has
                              # a Saturday Foundation Run, just at reduced weekly
@@ -349,7 +366,6 @@ _WEEK_SLOTS_RECOVERY = [
 # Map roles to preferred workout types
 _ROLE_TYPE_PREFS: dict[str, list[str]] = {
     "quality":       ["CV", "Tempo", "Progression", "Fartlek", "Over-Under/LI", "Fast Finish", "Hills", "Threshold", "Intervals"],
-    "quality_light": ["Fartlek", "Fast Finish", "Progression Intervals", "Steady State", "Tempo", "CV"],
     "foundation":    ["Foundation"],
     "long":          ["Long Run", "Depletion", "Endurance", "Foundation"],
     "long_short":    ["Endurance", "Long Run", "Foundation"],
@@ -358,6 +374,24 @@ _ROLE_TYPE_PREFS: dict[str, list[str]] = {
 
 # Synthetic uids used when the library is empty (fallback to role labels)
 _FALLBACK_UID = "placeholder:{role}"
+
+# Workouts classified as "Endurance" type are a mix of two distinct source
+# families that both feed into the same _resolve_workout_type() bucket:
+#   - ER codes ("Endurance Run"): time/duration-based, e.g. "45m Zone 2" —
+#     this is what the real 8020 source plans (data/level1.json,
+#     data/level2.json) actually schedule on the long day (see e.g.
+#     "ER5 (Endurance Run)", "ER007 Endurance Run" entries every Sunday).
+#   - RL/RLMS/RLFF/RLSP/RLD codes ("Running Long"/fast-finish/speed-play
+#     long variants): distance/km-based long runs — never used for the long
+#     day in the original source plans.
+# Long-day selection below prefers ER-style (time-based) candidates first to
+# match the original plans, only falling back to RL-style (km-based) ones if
+# no ER candidate is available.
+_RUNNING_LONG_KM_CODE = re.compile(r"\b(rl\d+|rlms|rlff\d*|rlsp\d*|rld\d+)\b", re.IGNORECASE)
+
+
+def _is_running_long_km_workout(name: str | None) -> bool:
+    return bool(name and _RUNNING_LONG_KM_CODE.search(name))
 
 
 def _select_week_workouts(
@@ -406,7 +440,6 @@ def _select_week_workouts(
         max(60.0, target_hours * 60 * 0.35),  # long run ≈ 35% of weekly volume
     )
     quality_target_min = max(35.0, target_hours * 60 * 0.14)
-    quality_light_target_min = max(25.0, target_hours * 60 * 0.10)
     foundation_target_min = max(35.0, target_hours * 60 * 0.11)
     recovery_target_min = max(20.0, target_hours * 60 * 0.08)
 
@@ -417,8 +450,6 @@ def _select_week_workouts(
             return min(long_run_target_min * 0.7, 120.0)
         if role_name == "quality":
             return quality_target_min
-        if role_name == "quality_light":
-            return quality_light_target_min
         if role_name == "recovery":
             return recovery_target_min
         return foundation_target_min
@@ -453,11 +484,19 @@ def _select_week_workouts(
             ]
             if candidates:
                 target_min = role_target_minutes(role)
+                prefer_endurance_run = role in ("long", "long_short") and pref_type == "Endurance"
 
-                # Pick the candidate whose duration is closest to role-specific target.
+                # Pick the candidate whose duration is closest to role-specific
+                # target. For the long-day "Endurance" pool, also deprioritize
+                # km-based "Running Long" (RL/RLMS/RLFF/RLSP/RLD) workouts in
+                # favor of time-based "Endurance Run" (ER) ones, matching how
+                # the original 8020 source plans schedule the long day.
                 def dist(w: dict) -> float:
                     d = w.get("duration_min") or target_min
-                    return abs(d - target_min)
+                    penalty = 100000.0 if (
+                        prefer_endurance_run and _is_running_long_km_workout(w.get("name"))
+                    ) else 0.0
+                    return penalty + abs(d - target_min)
 
                 candidates.sort(key=dist)
 
@@ -551,7 +590,6 @@ def _build_week_slots(
             ("Mon", "foundation"),
             ("Fri", "quality"),
             ("Tue", "quality"),
-            ("Wed", "quality_light"),
             ("Mon", "recovery"),
         ]
         while len(slots) > max_sessions:
