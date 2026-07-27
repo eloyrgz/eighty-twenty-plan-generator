@@ -146,6 +146,24 @@ def generate_plan(
                 (instance_id, week_num, day_name, workout_uid, notes),
             )
 
+        # Persist this week's actual generated phase/target/recovery flag,
+        # plus the SOURCE blueprint week_number it was resampled from by
+        # _scale_weeks (template["week_number"] — not the same as this
+        # loop's `week_num`, which is the generated week's sequential
+        # position). Callers such as import-plan-to-intervals's weekly-note
+        # matching need the source week number (data/weekly_notes.csv is
+        # authored against the blueprint's native week sequence), not the
+        # generated position or the blueprint's own looser phase_name
+        # categorization.
+        db.execute(
+            f"""
+            INSERT INTO {schema}.plan_instance_weeks
+                (plan_instance_id, week_number, source_week_number, phase_name, target_hours, is_recovery)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (instance_id, week_num, template.get("week_number"), phase, target_h, is_recovery),
+        )
+
         week_summaries.append({
             "week": week_num,
             "phase": phase,

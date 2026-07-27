@@ -727,6 +727,78 @@ def _load_weekly_notes_csv(path: Path) -> dict[int, dict[str, str]]:
     return notes
 
 
+def _group_weekly_notes_by_phase(notes: dict[int, dict[str, str]]) -> dict[str, list[str]]:
+    """Group note text by phase_name, preserving the CSV's week_number order.
+
+    Not used for matching notes to a plan (weekly_notes.csv's phase_name
+    vocabulary — "General Preparation"/"Transition"/"Race Specific"/etc. —
+    does not correspond to weekly_templates.phase_name in the DB —
+    "Endurance Build"/"Peak"/"Recovery" — so phase-based matching would
+    silently match nothing). Kept only as a small utility in case a future
+    caller wants a phase-grouped view of the CSV text itself.
+    """
+    by_phase: dict[str, list[str]] = {}
+    for week_number in sorted(notes):
+        info = notes[week_number]
+        phase = info["phase_name"] or "General Preparation"
+        by_phase.setdefault(phase, []).append(info["note"])
+    return by_phase
+
+
+def _load_plan_instance_source_weeks(
+    db: PlanGeneratorDB, schema: str, instance_id: int
+) -> dict[int, int]:
+    """generated week_number -> source blueprint week_number for a plan instance.
+
+    `source_week_number` is the ORIGINAL blueprint week (1..N) that
+    `_scale_weeks` resampled a given generated week from — this is what
+    data/weekly_notes.csv (authored against blueprint 1's native 18-week
+    sequence) is actually keyed by. Empty for plan instances created before
+    plan_instance_weeks existed (pre-migration) — callers should fall back
+    to matching weekly notes directly by the generated week_number instead.
+    """
+    rows = db.fetchall(
+        f"""
+        SELECT week_number, source_week_number
+        FROM {schema}.plan_instance_weeks
+        WHERE plan_instance_id = %s
+        ORDER BY week_number
+        """,
+        (instance_id,),
+    )
+    return {int(r[0]): int(r[1]) for r in rows if r[1] is not None}
+
+
+def _resolve_weekly_notes_for_instance(
+    weekly_notes: dict[int, dict[str, str]],
+    instance_source_weeks: dict[int, int],
+    plan_week_numbers: list[int],
+) -> dict[int, dict[str, str]]:
+    """Build the final generated week_number -> {phase_name, note} mapping.
+
+    Prefers looking up each generated week's REAL source blueprint week
+    (from plan_instance_weeks) against the CSV, so a plan with a different
+    week count than the CSV's native 18 still gets the note text for the
+    equivalent point in the resampled schedule. Falls back to matching the
+    CSV directly by the generated week_number when the instance predates
+    plan_instance_weeks (instance_source_weeks is empty) — identical to the
+    original behavior, which only worked correctly at exactly 18 weeks.
+    """
+    if not instance_source_weeks:
+        return {w: weekly_notes[w] for w in plan_week_numbers if w in weekly_notes}
+
+    resolved: dict[int, dict[str, str]] = {}
+    for week_number in plan_week_numbers:
+        source_week = instance_source_weeks.get(week_number)
+        if source_week is None:
+            continue
+        info = weekly_notes.get(source_week)
+        if info is None:
+            continue
+        resolved[week_number] = info
+    return resolved
+
+
 def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
     from .intervals_client import IntervalsAPIError, create_events_bulk, delete_events_bulk, get_api_key, get_athlete_id, get_workout
 
@@ -788,7 +860,24 @@ def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
         else:
             print(f"IMPORT WARNING: weekly notes CSV not found, skipping weekly notes: {candidate_path}")
 
-    note_weeks = sorted(w for w in week_mondays if w in weekly_notes) if weekly_notes_path else []
+    resolved_notes: dict[int, dict[str, str]] = {}
+    if weekly_notes_path:
+        db = PlanGeneratorDB(get_db_uri())
+        try:
+            instance_source_weeks = _load_plan_instance_source_weeks(db, args.schema, args.instance_id)
+        finally:
+            db.close()
+        if not instance_source_weeks:
+            print(
+                "IMPORT WARNING: no plan_instance_weeks rows for this instance (pre-dates source-week tracking) — "
+                "falling back to matching weekly notes by raw week_number, which only lines up correctly when this "
+                "plan's week count matches the notes CSV's native week count."
+            )
+        resolved_notes = _resolve_weekly_notes_for_instance(
+            weekly_notes, instance_source_weeks, sorted(week_mondays)
+        )
+
+    note_weeks = sorted(resolved_notes)
 
     if args.undo:
         external_ids = [_plan_event_external_id(args.instance_id, row) for row in usable_rows]
@@ -824,7 +913,7 @@ def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
 
     note_events: list[dict] = []
     for week_number in note_weeks:
-        info = weekly_notes[week_number]
+        info = resolved_notes[week_number]
         phase_name = info["phase_name"]
         title = f"Week {week_number} - {phase_name}" if phase_name else f"Week {week_number}"
         note_events.append({
@@ -1352,6 +1441,7 @@ def _cmd_analyze_plan(args: argparse.Namespace) -> None:
 def _cmd_generate_plan(args: argparse.Namespace) -> None:
     db = PlanGeneratorDB(get_db_uri())
     try:
+        ensure_schema(db, args.schema)
         result = generate_plan(
             db=db,
             schema=args.schema,
