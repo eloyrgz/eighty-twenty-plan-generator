@@ -15,6 +15,15 @@ from dotenv import load_dotenv
 
 from .config import get_db_uri, get_plan_schema
 from .db import PlanGeneratorDB
+from .intervals_push import (
+    build_intervals_lookup as _build_intervals_lookup,
+    extract_workout_code as _extract_workout_code,
+    extract_workout_code_loose as _extract_workout_code_loose,
+    load_instance_source_weeks as _load_plan_instance_source_weeks,
+    load_weekly_notes_csv as _load_weekly_notes_csv,
+    normalize_workout_code as _normalize_workout_code,
+    resolve_weekly_notes as _resolve_weekly_notes_for_instance,
+)
 from .plan_analyzer import analyze_source_plan_csv, analyze_source_plan_json
 from .plan_engine import generate_plan
 from .schema import ensure_schema
@@ -333,28 +342,6 @@ _DAY_TO_INDEX = {
     "Sat": 5,
     "Sun": 6,
 }
-
-
-def _extract_workout_code(name: str | None) -> str | None:
-    text = (name or "").upper()
-    matches = re.findall(r"\b([A-Z]{2,4}\d{1,3})\b", text)
-    for code in matches:
-        if code.startswith("WK"):
-            continue
-        return code
-    if matches:
-        return matches[0]
-    return None
-
-
-def _normalize_workout_code(code: str | None) -> str | None:
-    if not code:
-        return None
-    match = re.fullmatch(r"([A-Z]{2,4})(\d{1,3})", code.upper())
-    if not match:
-        return code.upper()
-    prefix, num = match.groups()
-    return f"{prefix}{int(num)}"
 
 
 def _compact_prescription(raw_text: str | None, *, max_chars: int = 1800) -> str | None:
@@ -710,23 +697,6 @@ def _weekly_note_external_id(instance_id: int, week_number: int) -> str:
     return f"plan-{instance_id}-note-w{week_number}"
 
 
-def _load_weekly_notes_csv(path: Path) -> dict[int, dict[str, str]]:
-    """Load per-week goal/phase notes (e.g. data/weekly_notes.csv).
-
-    Expected columns: week_number, phase_name, note.
-    """
-    notes: dict[int, dict[str, str]] = {}
-    with path.open(encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        for row in reader:
-            week_number = int(row["week_number"])
-            notes[week_number] = {
-                "phase_name": (row.get("phase_name") or "").strip(),
-                "note": (row.get("note") or "").strip(),
-            }
-    return notes
-
-
 def _group_weekly_notes_by_phase(notes: dict[int, dict[str, str]]) -> dict[str, list[str]]:
     """Group note text by phase_name, preserving the CSV's week_number order.
 
@@ -744,59 +714,6 @@ def _group_weekly_notes_by_phase(notes: dict[int, dict[str, str]]) -> dict[str, 
         by_phase.setdefault(phase, []).append(info["note"])
     return by_phase
 
-
-def _load_plan_instance_source_weeks(
-    db: PlanGeneratorDB, schema: str, instance_id: int
-) -> dict[int, int]:
-    """generated week_number -> source blueprint week_number for a plan instance.
-
-    `source_week_number` is the ORIGINAL blueprint week (1..N) that
-    `_scale_weeks` resampled a given generated week from — this is what
-    data/weekly_notes.csv (authored against blueprint 1's native 18-week
-    sequence) is actually keyed by. Empty for plan instances created before
-    plan_instance_weeks existed (pre-migration) — callers should fall back
-    to matching weekly notes directly by the generated week_number instead.
-    """
-    rows = db.fetchall(
-        f"""
-        SELECT week_number, source_week_number
-        FROM {schema}.plan_instance_weeks
-        WHERE plan_instance_id = %s
-        ORDER BY week_number
-        """,
-        (instance_id,),
-    )
-    return {int(r[0]): int(r[1]) for r in rows if r[1] is not None}
-
-
-def _resolve_weekly_notes_for_instance(
-    weekly_notes: dict[int, dict[str, str]],
-    instance_source_weeks: dict[int, int],
-    plan_week_numbers: list[int],
-) -> dict[int, dict[str, str]]:
-    """Build the final generated week_number -> {phase_name, note} mapping.
-
-    Prefers looking up each generated week's REAL source blueprint week
-    (from plan_instance_weeks) against the CSV, so a plan with a different
-    week count than the CSV's native 18 still gets the note text for the
-    equivalent point in the resampled schedule. Falls back to matching the
-    CSV directly by the generated week_number when the instance predates
-    plan_instance_weeks (instance_source_weeks is empty) — identical to the
-    original behavior, which only worked correctly at exactly 18 weeks.
-    """
-    if not instance_source_weeks:
-        return {w: weekly_notes[w] for w in plan_week_numbers if w in weekly_notes}
-
-    resolved: dict[int, dict[str, str]] = {}
-    for week_number in plan_week_numbers:
-        source_week = instance_source_weeks.get(week_number)
-        if source_week is None:
-            continue
-        info = weekly_notes.get(source_week)
-        if info is None:
-            continue
-        resolved[week_number] = info
-    return resolved
 
 
 def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
@@ -963,25 +880,6 @@ def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
         f"To undo: python -m plan_generator.cli import-plan-to-intervals --instance-id {args.instance_id} "
         f"--manifest-csv {manifest_path} --undo"
     )
-
-
-def _build_intervals_lookup(remote_workouts: list[dict]) -> dict[str, dict]:
-    """Index Intervals.icu workouts by normalized code and by exact name.
-
-    Keys are upper-cased so callers can look up with `_normalize_workout_code`
-    output or a raw workout name and get a case-insensitive match.
-    """
-    by_code: dict[str, dict] = {}
-    by_name: dict[str, dict] = {}
-    for workout in remote_workouts:
-        remote_name = str(workout.get("name") or "").strip()
-        if not remote_name:
-            continue
-        by_name.setdefault(remote_name.upper(), workout)
-        code = _normalize_workout_code(_extract_workout_code_loose(remote_name) or _extract_workout_code(remote_name))
-        if code:
-            by_code.setdefault(code.upper(), workout)
-    return {"by_code": by_code, "by_name": by_name}
 
 
 def _cmd_export_intervals_mapping_template(args: argparse.Namespace) -> None:
@@ -1239,16 +1137,6 @@ def _read_nested_zip_member(outer_zip_path: Path, source_file: str) -> bytes:
         finally:
             for nested in reversed(opened_nested):
                 nested.close()
-
-
-def _extract_workout_code_loose(text: str | None) -> str | None:
-    """Extract codes like RF24, RCV1, RRe12 from noisy names/filenames."""
-    value = (text or "").upper()
-    match = re.search(r"([A-Z]{2,4})\s*[-_ ]?\s*0*(\d{1,3})", value)
-    if not match:
-        return None
-    prefix, number = match.groups()
-    return f"{prefix}{int(number)}"
 
 
 def _index_fit_members_by_code(outer_zip_path: Path) -> dict[str, str]:
