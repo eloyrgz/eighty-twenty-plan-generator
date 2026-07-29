@@ -36,6 +36,8 @@ TYPE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(rf\d+|foundation)\b", re.IGNORECASE), "Foundation"),
     (re.compile(r"\b(er\d+|rl\d+|rlms|rlff\d+|rld\d+|endurance|long\s*run|depletion)\b", re.IGNORECASE), "Endurance"),
     (re.compile(r"\b(ran\d+|anaerobic\s*intervals?)\b", re.IGNORECASE), "Intervals"),
+    (re.compile(r"\b(r10k\d*|10k\s*pace\s*intervals?)\b", re.IGNORECASE), "Intervals"),
+    (re.compile(r"\b(r5k\d*|5k\s*pace\s*intervals?)\b", re.IGNORECASE), "Intervals"),
     (re.compile(r"\b(ra\d+|rae\d+|accelerations?|aerobic\s*intervals?)\b", re.IGNORECASE), "Intervals"),
     (re.compile(r"\b(rsp\d+|rlsp\d+|speed\s*play|vo2max\s*/?\s*speed)\b", re.IGNORECASE), "Variable-Int"),
     (re.compile(r"\b(rff\d+|fast\s*finish)\b", re.IGNORECASE), "Fast Finish"),
@@ -52,7 +54,7 @@ TYPE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(rsi\d*|short\s*intervals?)\b", re.IGNORECASE), "Intervals"),
     (re.compile(r"\b(rs\d+|strength)\b", re.IGNORECASE), "Strength"),
     (re.compile(r"\b(rd\d+|depletion)\b", re.IGNORECASE), "Endurance"),
-    (re.compile(r"\b(our|over\s*/?\s*under|lir)\b", re.IGNORECASE), "Over-Under/LI"),
+    (re.compile(r"\b(our\d*|over\s*/?\s*under|lir\d*)\b", re.IGNORECASE), "Over-Under/LI"),
     (re.compile(r"\b(rdi\d*|descending)\b", re.IGNORECASE), "Descending-Int"),
     (re.compile(r"\b(rvi\d*|variable)\b", re.IGNORECASE), "Variable-Int"),
 ]
@@ -499,3 +501,167 @@ def fetch_workout_library_rows(db: PlanGeneratorDB, schema: str) -> list[tuple]:
     ORDER BY workout_type, workout_name, workout_uid;
     """
     return db.fetchall(sql)
+
+
+# ---------------------------------------------------------------------------
+# Import from Intervals.icu API
+# ---------------------------------------------------------------------------
+
+def _extract_duration_from_workout_doc(doc: dict | None) -> float | None:
+    """Sum step durations from an Intervals.icu workout_doc to get total minutes."""
+    if not doc or not isinstance(doc, dict):
+        return None
+    steps = doc.get("steps")
+    if not steps:
+        return None
+
+    def _step_seconds(step: dict) -> float:
+        duration = step.get("duration", {})
+        if isinstance(duration, dict):
+            value = duration.get("value", 0)
+            units = (duration.get("units") or "").lower()
+            if units in ("min", "minutes"):
+                return float(value) * 60
+            elif units in ("sec", "seconds", "s"):
+                return float(value)
+            elif units == "km":
+                return float(value) * 330  # ~5:30/km estimate
+            elif units == "mi":
+                return float(value) * 530
+            elif value > 0:
+                return float(value)
+        elif isinstance(duration, (int, float)):
+            return float(duration)
+        return 0.0
+
+    def _walk_steps(steps_list: list) -> float:
+        secs = 0.0
+        for step in steps_list:
+            if not isinstance(step, dict):
+                continue
+            reps = step.get("reps", 1) or 1
+            if "steps" in step:
+                secs += reps * _walk_steps(step["steps"])
+            else:
+                secs += reps * _step_seconds(step)
+        return secs
+
+    total_seconds = _walk_steps(steps)
+    if total_seconds > 0:
+        return round(total_seconds / 60.0, 2)
+    return None
+
+
+def _workout_uid_from_intervals(workout: dict) -> str:
+    """Generate a stable UID from an Intervals.icu library workout."""
+    name = (workout.get("name") or "").strip()
+    intervals_id = str(workout.get("id", ""))
+    source = f"intervals.icu::folder:{workout.get('folder_id', '')}::{intervals_id}::{name}"
+    digest = hashlib.sha1(source.encode("utf-8")).hexdigest()[:12]
+    stem = re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")[:30]
+    return f"WK-{stem}-{digest}" if stem else f"WK-{digest}"
+
+
+def import_workouts_from_intervals(
+    db: PlanGeneratorDB,
+    schema: str,
+    workouts: list[dict],
+    *,
+    folder_id: int | None = None,
+) -> dict:
+    """Import workouts fetched from the Intervals.icu API into workout_library.
+
+    Args:
+        db: Database connection.
+        schema: DB schema name.
+        workouts: List of workout dicts from IntervalsClient.get_workouts().
+        folder_id: If provided, only import workouts from this folder.
+
+    Returns dict with counts: total, imported, skipped.
+    """
+    if folder_id is not None:
+        workouts = [w for w in workouts if w.get("folder_id") == folder_id]
+
+    imported = 0
+    skipped = 0
+
+    for workout in workouts:
+        name = (workout.get("name") or "").strip()
+        if not name:
+            skipped += 1
+            continue
+
+        uid = _workout_uid_from_intervals(workout)
+        intervals_id = workout.get("id")
+        workout_doc = workout.get("workout_doc")
+
+        # Duration: prefer moving_time from API, fall back to workout_doc parsing
+        moving_time = workout.get("moving_time")
+        if moving_time and moving_time > 0:
+            duration_minutes = round(moving_time / 60.0, 2)
+        else:
+            duration_minutes = _extract_duration_from_workout_doc(workout_doc)
+
+        # Infer type from normalized name
+        workout_type = _infer_type(name, "")
+        intensity = _infer_intensity(workout_type, None)
+        purpose = _infer_purpose(workout_type)
+
+        # Store Intervals.icu metadata
+        metadata = {
+            "intervals_id": intervals_id,
+            "folder_id": workout.get("folder_id"),
+            "source": "intervals_api",
+        }
+        if workout.get("category"):
+            metadata["category"] = workout["category"]
+
+        source_zip = f"intervals.icu/folder/{folder_id or workout.get('folder_id', 'unknown')}"
+        source_file = f"workout_{intervals_id}"
+
+        description = workout.get("description") or ""
+
+        upsert_sql = f"""
+        INSERT INTO {schema}.workout_library (
+            workout_uid, source_zip, source_file, workout_name, workout_type,
+            duration_minutes, tss, intensity, purpose, hr_zones, metadata, raw_text
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+        ON CONFLICT (workout_uid) DO UPDATE SET
+            source_zip = EXCLUDED.source_zip,
+            source_file = EXCLUDED.source_file,
+            workout_name = EXCLUDED.workout_name,
+            workout_type = EXCLUDED.workout_type,
+            duration_minutes = EXCLUDED.duration_minutes,
+            tss = EXCLUDED.tss,
+            intensity = EXCLUDED.intensity,
+            purpose = EXCLUDED.purpose,
+            hr_zones = EXCLUDED.hr_zones,
+            metadata = EXCLUDED.metadata,
+            raw_text = EXCLUDED.raw_text;
+        """
+        db.execute(
+            upsert_sql,
+            (
+                uid,
+                source_zip,
+                source_file,
+                name,
+                workout_type,
+                duration_minutes,
+                None,  # tss
+                intensity,
+                purpose,
+                None,  # hr_zones
+                json.dumps(metadata),
+                description,
+            ),
+        )
+        imported += 1
+
+    return {
+        "total": len(workouts) + skipped,
+        "imported": imported,
+        "skipped": skipped,
+        "folder_id": folder_id,
+    }

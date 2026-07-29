@@ -22,7 +22,7 @@ FIT_INPUT_DIR ?=
 FIT_OUTPUT_DIR ?= exports/corrected_fit
 FIT_AUDIT_CSV ?= exports/fit_hr_audit.csv
 
-.PHONY: help init-db reset-db clean-exports import-workouts analyze-sources generate export-plan-json export-plan-csv export-plan-ics export-plan-workout-files export-intervals-mapping-template export-plan-link-manifest import-plan-to-intervals repair-fit-hr-targets add-fit-descriptions export-library quality-report pipeline
+.PHONY: help init-db reset-db clean-exports import-workouts import-workouts-from-intervals analyze-sources generate export-plan-json export-plan-csv export-plan-ics export-plan-workout-files export-intervals-mapping-template export-plan-link-manifest import-plan-to-intervals repair-fit-hr-targets add-fit-descriptions export-library quality-report pipeline
 
 help:
 	@printf '%s\n' \
@@ -31,6 +31,7 @@ help:
 	  '  make reset-db SCHEMA=plan_gen' \
 	  '  make clean-exports' \
 	  '  make import-workouts WORKOUT_ZIP=data/workouts_from_levels.zip' \
+	  '  make import-workouts-from-intervals FOLDER_ID=897374' \
 	  '  make analyze-sources PLAN_L1=data/level1.json PLAN_L2=data/level2.json' \
 	  '  make generate BLUEPRINT_ID=4 LABEL="Eloy 2027 Ultra 50K"' \
 	  '  make export-plan-json' \
@@ -60,6 +61,9 @@ clean-exports:
 
 import-workouts:
 	$(PYTHON) -m plan_generator.cli --schema $(SCHEMA) import-workouts --zip $(WORKOUT_ZIP)
+
+import-workouts-from-intervals:
+	$(PYTHON) -m plan_generator.cli --schema $(SCHEMA) import-workouts-from-intervals $(if $(FOLDER_ID),--folder-id $(FOLDER_ID),)
 
 analyze-sources:
 	$(PYTHON) -m plan_generator.cli --schema $(SCHEMA) analyze-plan --plan $(PLAN_L1) --name $(PLAN_L1_NAME)

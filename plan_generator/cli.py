@@ -28,7 +28,12 @@ from .plan_analyzer import analyze_source_plan_csv, analyze_source_plan_json
 from .plan_engine import generate_plan
 from .schema import ensure_schema
 from .fit_repair import collect_fit_files, repair_fit_hr_targets_for_file, add_descriptions_to_fit_file
-from .workout_library import fetch_workout_library_rows, import_workouts_from_zip, summarize_workout_library
+from .workout_library import (
+    fetch_workout_library_rows,
+    import_workouts_from_intervals,
+    import_workouts_from_zip,
+    summarize_workout_library,
+)
 
 
 def _load_plan_instance_rows(db: PlanGeneratorDB, schema: str, instance_id: int | None) -> tuple[tuple, list[tuple]]:
@@ -113,6 +118,46 @@ def _cmd_import_workouts(args: argparse.Namespace) -> None:
             print(f"IMPORTED: {result['zip']} parsed={result['parsed']} upserted={result['upserted']}")
 
         print(f"DONE: parsed={totals['parsed']} upserted={totals['upserted']}")
+    finally:
+        db.close()
+
+
+def _cmd_import_workouts_from_intervals(args: argparse.Namespace) -> None:
+    import os
+    from .intervals_client import IntervalsAPIError, get_api_key, get_athlete_id, list_workouts
+
+    api_key = get_api_key()
+    athlete_id = get_athlete_id()
+    if not api_key or not athlete_id:
+        print("ERROR: set INTERVALS_API_KEY and INTERVALS_ATHLETE_ID in .env")
+        return
+
+    folder_id = getattr(args, "folder_id", None)
+    if folder_id is None:
+        folder_id_env = os.getenv("INTERVALS_WORKOUT_FOLDER_ID")
+        if folder_id_env:
+            folder_id = int(folder_id_env)
+
+    try:
+        remote_workouts = list_workouts(athlete_id, api_key)
+    except IntervalsAPIError as exc:
+        print(f"ERROR: failed to fetch workouts from Intervals.icu: {exc}")
+        return
+
+    print(f"Fetched {len(remote_workouts)} workouts from Intervals.icu")
+    if folder_id:
+        print(f"Filtering to folder_id={folder_id}")
+
+    db = PlanGeneratorDB(get_db_uri())
+    try:
+        ensure_schema(db, args.schema)
+        result = import_workouts_from_intervals(
+            db, args.schema, remote_workouts, folder_id=folder_id,
+        )
+        print(
+            f"DONE: imported={result['imported']} skipped={result['skipped']} "
+            f"folder_id={result['folder_id']}"
+        )
     finally:
         db.close()
 
@@ -1554,6 +1599,14 @@ def _build_parser() -> argparse.ArgumentParser:
     import_workouts = subparsers.add_parser("import-workouts", help="Import workout metadata from one or more ZIP files")
     import_workouts.add_argument("--zip", nargs="+", required=True, help="Path(s) to source workout ZIP files")
     import_workouts.set_defaults(func=_cmd_import_workouts)
+
+    import_intervals = subparsers.add_parser(
+        "import-workouts-from-intervals",
+        help="Import workouts from Intervals.icu library into the local workout_library DB",
+    )
+    import_intervals.add_argument("--folder-id", type=int, default=None,
+                                  help="Intervals.icu folder ID to import from (default: INTERVALS_WORKOUT_FOLDER_ID env)")
+    import_intervals.set_defaults(func=_cmd_import_workouts_from_intervals)
 
     summary = subparsers.add_parser("summary", help="Show workout library summary")
     summary.set_defaults(func=_cmd_summary)

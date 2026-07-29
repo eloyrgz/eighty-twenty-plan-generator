@@ -133,6 +133,10 @@ def generate_plan(
         total_weeks = len(scaled)
         week_progression = (week_num - 1) / max(total_weeks - 1, 1)
 
+        # The final week is race week: drop the long run (race is on the
+        # weekend) and keep only light Tue-Sat sessions.
+        is_race_week = (week_num == total_weeks)
+
         workouts = _select_week_workouts(
             template=template,
             library=library,
@@ -145,6 +149,7 @@ def generate_plan(
             unavailable_days=unavailable_days,
             role_counters=role_counters,
             week_progression=week_progression,
+            is_race_week=is_race_week,
         )
 
         for day_name, workout_uid, notes in workouts:
@@ -392,9 +397,23 @@ _WEEK_SLOTS_RECOVERY = [
     ("Sun", "long_short"),   # shorter endurance run
 ]
 
+# Race week: the final week before the race. Races are typically on the
+# weekend, so the long run (normally Sun) is dropped entirely. The week
+# has light workouts Tue-Sat to keep legs fresh, with Mon off.
+# Matches the real 8020 source data (data/level2.json): last week has
+# Tue Fartlek, Wed Foundation, Thu Foundation, Fri Fast Finish, Sat short
+# Foundation — no Sunday workout (race day).
+_WEEK_SLOTS_RACE = [
+    ("Tue", "quality"),
+    ("Wed", "foundation"),
+    ("Thu", "foundation"),
+    ("Fri", "quality"),
+    ("Sat", "foundation"),
+]
+
 # Map roles to preferred workout types
 _ROLE_TYPE_PREFS: dict[str, list[str]] = {
-    "quality":       ["CV", "Tempo", "Progression", "Fartlek", "Over-Under/LI", "Fast Finish", "Hills", "Threshold", "Intervals"],
+    "quality":       ["CV", "Cruise", "Tempo", "Steady State", "Progression", "Progression Intervals", "Fartlek", "Over-Under/LI", "Fast Finish", "Hills", "Marathon Pace", "Variable-Int", "Descending-Int", "Threshold", "Intervals"],
     "foundation":    ["Foundation"],
     "long":          ["Long Run", "Depletion", "Endurance", "Foundation"],
     "long_short":    ["Endurance", "Long Run", "Foundation"],
@@ -435,6 +454,7 @@ def _select_week_workouts(
     unavailable_days: list[str] | None,
     role_counters: dict[str, int] | None = None,
     week_progression: float = 1.0,
+    is_race_week: bool = False,
 ) -> list[tuple[str, str, str]]:
     """
     Returns list of (day_name, workout_uid, notes) for one training week.
@@ -452,6 +472,7 @@ def _select_week_workouts(
         role_counters = {}
     slots = _build_week_slots(
         is_recovery=is_recovery,
+        is_race_week=is_race_week,
         preferred_long_run_day=preferred_long_run_day,
         max_sessions=max_sessions,
         include_recovery=include_recovery,
@@ -464,18 +485,47 @@ def _select_week_workouts(
         t = w.get("type") or "Unknown"
         by_type.setdefault(t, []).append(w)
 
-    # Scale long run duration proportionally to target hours, with
-    # progressive build-up: early weeks use a smaller share (25%) of weekly
-    # volume for the long run, ramping up to the full 35% at peak. This
-    # prevents week 1 from having an unreasonably long run.
+    # Compute per-role duration targets that sum to the week's budget.
+    # Long run gets a progressive share (25%→35%), the remainder is split
+    # among the other slots proportionally: quality gets ~2× foundation.
+    budget_min = target_hours * 60
     long_run_pct = 0.25 + 0.10 * week_progression  # 25% → 35%
     long_run_target_min = min(
         max_long_run_h * 60,
-        max(60.0, target_hours * 60 * long_run_pct),
+        max(60.0, budget_min * long_run_pct),
     )
-    quality_target_min = max(35.0, target_hours * 60 * 0.14)
-    foundation_target_min = max(35.0, target_hours * 60 * 0.11)
-    recovery_target_min = max(20.0, target_hours * 60 * 0.08)
+
+    # Count non-long slots to distribute remaining budget
+    num_quality = sum(1 for _, role in slots if role == "quality")
+    num_foundation = sum(1 for _, role in slots if role == "foundation")
+    num_recovery_slots = sum(1 for _, role in slots if role == "recovery")
+    num_long = sum(1 for _, role in slots if role == "long")
+    num_long_short = sum(1 for _, role in slots if role == "long_short")
+
+    remaining = budget_min
+    if num_long:
+        remaining -= long_run_target_min * num_long
+    if num_long_short:
+        long_short_target_min = min(long_run_target_min * 0.7, 120.0)
+        remaining -= long_short_target_min * num_long_short
+    else:
+        long_short_target_min = 0.0
+
+    # Quality slots get more share than foundation in normal weeks (2×),
+    # but in recovery weeks they get equal share (1×) to keep intensity
+    # sessions shorter — matching source plans where recovery-week quality
+    # sessions are noticeably shorter than normal-week ones.
+    quality_weight = 1.2 if is_recovery else 2.0
+    weighted_slots = num_quality * quality_weight + num_foundation * 1.0 + num_recovery_slots * 0.6
+    if weighted_slots > 0:
+        unit = remaining / weighted_slots
+        quality_target_min = max(35.0, unit * quality_weight)
+        foundation_target_min = max(35.0, unit * 1.0)
+        recovery_target_min = max(20.0, unit * 0.6)
+    else:
+        quality_target_min = max(35.0, budget_min * 0.14)
+        foundation_target_min = max(35.0, budget_min * 0.11)
+        recovery_target_min = max(20.0, budget_min * 0.08)
 
     def role_target_minutes(role_name: str) -> float:
         if role_name == "long":
@@ -489,7 +539,7 @@ def _select_week_workouts(
         return foundation_target_min
 
     result: list[tuple[str, str, str]] = []
-    used_uids: set[str] = set()
+    used_uids_quality: set[str] = set()  # Only prevent repeats for quality slots
 
     for day_name, role in slots:
         prefs = _ROLE_TYPE_PREFS.get(role, ["Foundation"])
@@ -503,18 +553,28 @@ def _select_week_workouts(
         # from the library would always fall through to the SAME next
         # available type (e.g. "Tempo") for every single week, since the
         # original loop stopped at the first type with any candidates.
+        #
+        # Long/long_short roles skip rotation: their variety comes from
+        # different durations each week, and rotating into Foundation too
+        # early causes severe duration undershoots (Foundation caps at 120m
+        # while Endurance goes to 240m).
         available_types = [t for t in prefs if by_type.get(t)]
-        if available_types:
+        if available_types and role not in ("long", "long_short"):
             offset = role_counters.get(role, 0) % len(available_types)
             ordered_types = available_types[offset:] + available_types[:offset]
             role_counters[role] = role_counters.get(role, 0) + 1
         else:
-            ordered_types = prefs
+            ordered_types = available_types or prefs
 
         for pref_type in ordered_types:
+            # Quality slots avoid repeats within the same week to ensure
+            # workout variety; foundation/recovery/long slots allow repeats
+            # (matching real source plans where the same foundation run is
+            # used on Wed, Thu, and Sat).
+            exclude = used_uids_quality if role == "quality" else set()
             candidates = [
                 w for w in by_type.get(pref_type, [])
-                if w["uid"] not in used_uids
+                if w["uid"] not in exclude
             ]
             if candidates:
                 target_min = role_target_minutes(role)
@@ -525,19 +585,24 @@ def _select_week_workouts(
                 # km-based "Running Long" (RL/RLMS/RLFF/RLSP/RLD) workouts in
                 # favor of time-based "Endurance Run" (ER) ones, matching how
                 # the original 8020 source plans schedule the long day.
+                #
+                # For recovery weeks, prefer candidates at-or-below target so
+                # total weekly duration stays below the preceding build week.
                 def dist(w: dict) -> float:
                     d = w.get("duration_min") or target_min
                     penalty = 100000.0 if (
                         prefer_endurance_run and _is_running_long_km_workout(w.get("name"))
                     ) else 0.0
-                    return penalty + abs(d - target_min)
+                    over_penalty = 50.0 if (is_recovery and d > target_min) else 0.0
+                    return penalty + over_penalty + abs(d - target_min)
 
                 candidates.sort(key=dist)
 
             if candidates:
                 chosen = candidates[0]
                 uid = chosen["uid"]
-                used_uids.add(uid)
+                if role == "quality":
+                    used_uids_quality.add(uid)
                 notes = f"{role}:{pref_type}"
                 break
 
@@ -547,12 +612,10 @@ def _select_week_workouts(
 
         result.append((day_name, uid, notes))
 
-    # --- Weekly hour cap enforcement ---
-    # After selecting all workouts, ensure total scheduled time does not
-    # exceed the week's target_hours budget. If over, swap foundation/recovery
-    # slots to shorter library alternatives (preserving long and quality).
-    budget_min = target_hours * 60
-    result = _cap_weekly_duration(result, library, by_type, used_uids, budget_min)
+    # No weekly hour cap — the per-slot target allocation already distributes
+    # the budget, and closest-match selection naturally lands near the target.
+    # Capping would only swap/drop workouts downward, creating systematic
+    # undershooting vs the source plan.
 
     return result
 
@@ -675,12 +738,18 @@ def _choose_long_run_day(preferred_long_run_day: str, unavailable_days: set[str]
 def _build_week_slots(
     *,
     is_recovery: bool,
+    is_race_week: bool = False,
     preferred_long_run_day: str,
     max_sessions: int | None,
     include_recovery: bool,
     unavailable_days: list[str] | None,
 ) -> list[tuple[str, str]]:
-    slots = list(_WEEK_SLOTS_RECOVERY if is_recovery else _WEEK_SLOTS_NORMAL)
+    if is_race_week:
+        slots = list(_WEEK_SLOTS_RACE)
+    elif is_recovery:
+        slots = list(_WEEK_SLOTS_RECOVERY)
+    else:
+        slots = list(_WEEK_SLOTS_NORMAL)
 
     long_role = "long_short" if is_recovery else "long"
     unavailable = {_normalize_day(day) for day in (unavailable_days or [])}

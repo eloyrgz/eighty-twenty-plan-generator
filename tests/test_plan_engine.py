@@ -17,6 +17,7 @@ class PlanEngineTests(unittest.TestCase):
     def test_select_week_workouts_uses_endurance_for_long_slot(self) -> None:
         library = {
             "fnd-1": {"uid": "fnd-1", "name": "RF060 Foundation", "type": "Foundation", "duration_min": 60.0},
+            "fnd-2": {"uid": "fnd-2", "name": "RF035 Foundation", "type": "Foundation", "duration_min": 35.0},
             "cv-1": {"uid": "cv-1", "name": "RCV36", "type": "CV", "duration_min": 50.0},
             "end-1": {"uid": "end-1", "name": "ER180", "type": "Endurance", "duration_min": 180.0},
             "rec-1": {"uid": "rec-1", "name": "RRE30", "type": "Recovery", "duration_min": 30.0},
