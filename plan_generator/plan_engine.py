@@ -55,7 +55,7 @@ def generate_plan(
     blueprint_id: int,
     athlete_label: str,
     available_weeks: int = 18,
-    target_hours: float = 5.7,
+    target_hours: float | None = None,
     current_ctl: float = 0.0,
     max_long_run_h: float = 4.0,
     include_recovery: bool | None = None,
@@ -64,16 +64,21 @@ def generate_plan(
     unavailable_days: list[str] | None = None,
     race_distance_km: float = 50.0,
 ) -> dict:
-    # Auto-decide recovery runs if caller didn't override
-    if include_recovery is None:
-        include_recovery = target_hours >= 6.0
-
     unavailable_days = [_normalize_day(day) for day in (unavailable_days or [])]
 
     # Load source weekly templates
     templates = _load_templates(db, schema, blueprint_id)
     if not templates:
         return {"status": "error", "reason": f"No weekly templates found for blueprint_id={blueprint_id}"}
+
+    # Default target_hours to the blueprint's native average when not specified
+    if target_hours is None:
+        src_hours = [t.get("target_hours") for t in templates if t.get("target_hours")]
+        target_hours = sum(src_hours) / len(src_hours) if src_hours else 5.7
+
+    # Auto-decide recovery runs if caller didn't override
+    if include_recovery is None:
+        include_recovery = target_hours >= 6.0
 
     # Scale templates to match available_weeks
     scaled = _scale_weeks(templates, available_weeks)
@@ -123,6 +128,11 @@ def generate_plan(
         focus = template.get("key_focus", "")
         phase = template.get("phase_name", "Build")
 
+        # Week progression (0.0 → 1.0) used to scale long run duration
+        # progressively — shorter in early weeks, full length in peak weeks.
+        total_weeks = len(scaled)
+        week_progression = (week_num - 1) / max(total_weeks - 1, 1)
+
         workouts = _select_week_workouts(
             template=template,
             library=library,
@@ -134,6 +144,7 @@ def generate_plan(
             max_sessions=max_sessions,
             unavailable_days=unavailable_days,
             role_counters=role_counters,
+            week_progression=week_progression,
         )
 
         for day_name, workout_uid, notes in workouts:
@@ -423,6 +434,7 @@ def _select_week_workouts(
     max_sessions: int | None,
     unavailable_days: list[str] | None,
     role_counters: dict[str, int] | None = None,
+    week_progression: float = 1.0,
 ) -> list[tuple[str, str, str]]:
     """
     Returns list of (day_name, workout_uid, notes) for one training week.
@@ -452,10 +464,14 @@ def _select_week_workouts(
         t = w.get("type") or "Unknown"
         by_type.setdefault(t, []).append(w)
 
-    # Scale long run duration proportionally to target hours.
+    # Scale long run duration proportionally to target hours, with
+    # progressive build-up: early weeks use a smaller share (25%) of weekly
+    # volume for the long run, ramping up to the full 35% at peak. This
+    # prevents week 1 from having an unreasonably long run.
+    long_run_pct = 0.25 + 0.10 * week_progression  # 25% → 35%
     long_run_target_min = min(
         max_long_run_h * 60,
-        max(60.0, target_hours * 60 * 0.35),  # long run ≈ 35% of weekly volume
+        max(60.0, target_hours * 60 * long_run_pct),
     )
     quality_target_min = max(35.0, target_hours * 60 * 0.14)
     foundation_target_min = max(35.0, target_hours * 60 * 0.11)
@@ -530,6 +546,109 @@ def _select_week_workouts(
             notes = f"placeholder:{role}"
 
         result.append((day_name, uid, notes))
+
+    # --- Weekly hour cap enforcement ---
+    # After selecting all workouts, ensure total scheduled time does not
+    # exceed the week's target_hours budget. If over, swap foundation/recovery
+    # slots to shorter library alternatives (preserving long and quality).
+    budget_min = target_hours * 60
+    result = _cap_weekly_duration(result, library, by_type, used_uids, budget_min)
+
+    return result
+
+
+def _cap_weekly_duration(
+    result: list[tuple[str, str, str]],
+    library: dict[str, dict],
+    by_type: dict[str, list[dict]],
+    used_uids: set[str],
+    budget_min: float,
+) -> list[tuple[str, str, str]]:
+    """
+    If the total scheduled duration exceeds budget_min, swap lower-priority
+    slots (foundation first, then recovery) to shorter alternatives from the
+    library. If still over budget after swapping, drop the lowest-priority
+    slots entirely. Long and quality slots are never touched.
+    """
+    def _workout_duration(uid: str) -> float:
+        entry = library.get(uid)
+        if entry:
+            return entry.get("duration_min") or 0.0
+        return 0.0
+
+    total = sum(_workout_duration(uid) for _, uid, _ in result)
+    if total <= budget_min:
+        return result
+
+    # Priority order for swapping/dropping: foundation slots first, then recovery
+    swap_priority = ["foundation", "recovery"]
+
+    # --- Phase 1: swap to shorter alternatives ---
+    swappable = []
+    for idx, (day_name, uid, notes) in enumerate(result):
+        role = notes.split(":")[0] if ":" in notes else ""
+        if role in swap_priority and not uid.startswith("placeholder:"):
+            dur = _workout_duration(uid)
+            swappable.append((idx, role, uid, dur))
+    swappable.sort(key=lambda x: -x[3])  # longest first
+
+    overshoot = total - budget_min
+
+    for idx, role, current_uid, current_dur in swappable:
+        if overshoot <= 0:
+            break
+
+        # Find a shorter alternative of the same type
+        notes_str = result[idx][2]
+        pref_type = notes_str.split(":", 1)[1] if ":" in notes_str else "Foundation"
+        candidates = [
+            w for w in by_type.get(pref_type, [])
+            if w["uid"] not in used_uids
+            and (w.get("duration_min") or 0) < current_dur
+        ]
+        if not candidates:
+            continue
+
+        # Pick the longest candidate that still saves time
+        candidates.sort(key=lambda w: -(w.get("duration_min") or 0))
+        chosen = None
+        for c in candidates:
+            c_dur = c.get("duration_min") or 0
+            savings = current_dur - c_dur
+            if savings > 0:
+                chosen = c
+                break
+
+        if chosen:
+            savings = current_dur - (chosen.get("duration_min") or 0)
+            used_uids.discard(current_uid)
+            used_uids.add(chosen["uid"])
+            day_name = result[idx][0]
+            result[idx] = (day_name, chosen["uid"], notes_str)
+            overshoot -= savings
+
+    # --- Phase 2: drop slots if still over budget ---
+    if overshoot > 0:
+        # Drop foundation slots (shortest duration first to minimize impact),
+        # then recovery, until within budget. Never drop long/quality.
+        droppable = []
+        for idx, (day_name, uid, notes) in enumerate(result):
+            role = notes.split(":")[0] if ":" in notes else ""
+            if role in swap_priority:
+                dur = _workout_duration(uid)
+                droppable.append((idx, dur))
+        droppable.sort(key=lambda x: x[1])  # shortest first (least impactful)
+
+        indices_to_remove = set()
+        for idx, dur in droppable:
+            if overshoot <= 0:
+                break
+            indices_to_remove.add(idx)
+            used_uids.discard(result[idx][1])
+            overshoot -= dur
+
+        if indices_to_remove:
+            result = [r for i, r in enumerate(result) if i not in indices_to_remove]
 
     return result
 

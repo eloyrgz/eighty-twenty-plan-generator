@@ -807,6 +807,8 @@ def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
         print(f"UNDO: requested deletion of {len(external_ids)} events (instance_id={args.instance_id})")
         return
 
+    from .intervals_push import normalize_description_repeats, normalize_workout_doc
+
     workout_cache: dict[str, dict] = {}
     events: list[dict] = []
     for row in usable_rows:
@@ -818,15 +820,19 @@ def _cmd_import_plan_to_intervals(args: argparse.Namespace) -> None:
                 print(f"IMPORT WARNING: failed to fetch workout {workout_id}: {exc}")
                 continue
         workout = workout_cache[workout_id]
-        events.append({
+        raw_description = workout.get("description") or ""
+        event = {
             "start_date_local": f"{row['date']}T00:00:00",
             "category": "WORKOUT",
             "type": workout.get("type") or "Run",
             "name": workout.get("name") or row.get("workout_name") or row.get("workout_code") or "Planned Workout",
-            "description": workout.get("description") or "",
+            "description": normalize_description_repeats(raw_description),
             "moving_time": workout.get("moving_time"),
             "external_id": _plan_event_external_id(args.instance_id, row),
-        })
+        }
+        if workout.get("workout_doc"):
+            event["workout_doc"] = normalize_workout_doc(workout["workout_doc"])
+        events.append(event)
 
     note_events: list[dict] = []
     for week_number in note_weeks:
@@ -1659,8 +1665,8 @@ def _build_parser() -> argparse.ArgumentParser:
                      help="Blueprint ID (1=L1, 2=L2)")
     gen.add_argument("--label", required=True, help="Athlete label, e.g. 'Eloy 2027 Ultra'")
     gen.add_argument("--weeks", type=int, default=18, help="Available weeks until race (default: 18)")
-    gen.add_argument("--hours", "--target-hours", dest="hours", type=float, default=5.7,
-                     help="Target average weekly hours (default: 5.7)")
+    gen.add_argument("--hours", "--target-hours", dest="hours", type=float, default=None,
+                     help="Target average weekly hours (default: blueprint's native average — L1≈5.7h, L2≈6.9h)")
     gen.add_argument("--ctl", type=float, default=0.0, help="Current CTL / fitness baseline (default: 0)")
     gen.add_argument("--max-long-run", type=float, default=4.0, dest="max_long_run", help="Cap on longest run in hours (default: 4.0)")
     gen.add_argument("--distance", type=float, default=50.0, help="Race distance in km (default: 50)")

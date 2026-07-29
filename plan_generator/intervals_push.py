@@ -111,6 +111,81 @@ def match_workout(
 
 
 # ---------------------------------------------------------------------------
+# Workout doc / description normalization
+# ---------------------------------------------------------------------------
+
+_REPEAT_TEXT_RE = re.compile(r".*?(\d+)\s*x\b.*", re.IGNORECASE | re.DOTALL)
+_DESC_REPEAT_LINE_RE = re.compile(
+    r"^([ \t]*)(?:.*?\b)?(\d+)\s*(?:repetitions?|repetittions?)?\s*(\d+)?x\s*$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_repeat_step_text(step: dict) -> dict:
+    """Normalize the text field of a repeat step to just 'Nx'.
+
+    Intervals.icu requires the repeat header to be exactly 'Nx' (e.g. '3x')
+    without leading whitespace or extra words for proper rendering.
+    """
+    reps = step.get("reps")
+    if reps is None:
+        return step
+    step = dict(step)  # shallow copy
+    step["text"] = f"{reps}x"
+    if "steps" in step:
+        step["steps"] = [_normalize_repeat_step_text(s) if "reps" in s else s for s in step["steps"]]
+    return step
+
+
+def normalize_workout_doc(doc: dict | None) -> dict | None:
+    """Normalize a workout_doc, fixing repeat step text fields."""
+    if not doc or not isinstance(doc, dict):
+        return doc
+    steps = doc.get("steps")
+    if not steps:
+        return doc
+    new_steps = []
+    for step in steps:
+        if isinstance(step, dict) and "reps" in step:
+            new_steps.append(_normalize_repeat_step_text(step))
+        else:
+            new_steps.append(step)
+    doc = dict(doc)
+    doc["steps"] = new_steps
+    return doc
+
+
+def normalize_description_repeats(description: str) -> str:
+    """Fix repeat markers in Intervals.icu workout description text.
+
+    Ensures lines like ' 3x ', '10 repetitions 10x', '8 Repetittions 8x'
+    become just '3x', '10x', '8x' — which Intervals.icu requires for
+    correct repeat-block parsing.
+    """
+    if not description:
+        return description
+    lines = description.split("\n")
+    result = []
+    for line in lines:
+        # Match lines that contain a repeat marker pattern
+        m = re.match(
+            r"^[ \t]*(?:.*?\b)?(\d+)\s*(?:repetitions?|repetittions?)?\s*(?:\d+\s*)?x\s*$",
+            line,
+            re.IGNORECASE,
+        )
+        if m:
+            result.append(f"{m.group(1)}x")
+        else:
+            # Also catch simple " 3x " with leading/trailing whitespace
+            m2 = re.match(r"^[ \t]+(\d+x)\s*$", line, re.IGNORECASE)
+            if m2:
+                result.append(m2.group(1))
+            else:
+                result.append(line)
+    return "\n".join(result)
+
+
+# ---------------------------------------------------------------------------
 # Event construction
 # ---------------------------------------------------------------------------
 
@@ -135,17 +210,18 @@ def build_workout_event(
     If a matching remote (library) workout is provided, its fields take
     priority — including workout_doc for structured steps.
     """
+    raw_description = (remote.get("description") if remote else None) or notes or ""
     event = {
         "start_date_local": f"{event_date.isoformat()}T00:00:00",
         "category": "WORKOUT",
         "type": (remote.get("type") if remote else None) or "Run",
         "name": (remote.get("name") if remote else None) or workout_name or f"{workout_type} workout",
-        "description": (remote.get("description") if remote else None) or notes or "",
+        "description": normalize_description_repeats(raw_description),
         "moving_time": (remote.get("moving_time") if remote else None) or int((duration_minutes or 60) * 60),
         "external_id": f"plan_{instance_id}_w{week_num}_{day_name}_{workout_uid}",
     }
     if remote and remote.get("workout_doc"):
-        event["workout_doc"] = remote["workout_doc"]
+        event["workout_doc"] = normalize_workout_doc(remote["workout_doc"])
     return event
 
 
