@@ -27,9 +27,12 @@ SUPABASE_DB_URI=postgresql://...
 SUPABASE_POOLER_DB_URI=postgresql://...
 PLAN_GEN_SCHEMA=plan_gen
 
-# Optional: only needed for --auto-match / import-plan-to-intervals
+# Optional: only needed for --auto-match / import-plan-to-intervals / import-workouts-from-intervals
 INTERVALS_API_KEY=your_api_key_here
 INTERVALS_ATHLETE_ID=i12345
+
+# Optional: default Intervals.icu workout library folder to import from
+INTERVALS_WORKOUT_FOLDER_ID=897374
 ```
 
 ## Install
@@ -90,10 +93,10 @@ rationale comments directly above `_WEEK_SLOTS_NORMAL` in `plan_engine.py`.
 | Day | Role | Preferred workout types (in rotation order) |
 |-----|------|----------------------------------------------|
 | Mon | `recovery` (dropped entirely -> true rest day if `include_recovery` is off, or downgraded to `foundation` if a different `--off-day` is configured) | Recovery |
-| Tue | `quality` (hard session) | CV, Tempo, Progression, Fartlek, Over-Under/LI, Fast Finish, Hills, Threshold, Intervals |
+| Tue | `quality` (hard session) | CV, Cruise, Tempo, Steady State, Progression, Progression Intervals, Fartlek, Over-Under/LI, Fast Finish, Hills, Marathon Pace, Variable-Int, Descending-Int, Threshold, Intervals |
 | Wed | `foundation` (easy) | Foundation |
 | Thu | `foundation` (easy) | Foundation |
-| Fri | `quality` (hard session, same role/pref list as Tue) | CV, Tempo, Progression, Fartlek, Over-Under/LI, Fast Finish, Hills, Threshold, Intervals |
+| Fri | `quality` (hard session, same role/pref list as Tue) | CV, Cruise, Tempo, Steady State, Progression, Progression Intervals, Fartlek, Over-Under/LI, Fast Finish, Hills, Marathon Pace, Variable-Int, Descending-Int, Threshold, Intervals |
 | Sat | `foundation` (easy) | Foundation |
 | Sun | `long` (moved to `--long-run-day` if set) | Long Run, Depletion, Endurance, Foundation |
 
@@ -110,6 +113,17 @@ rationale comments directly above `_WEEK_SLOTS_NORMAL` in `plan_engine.py`.
 | Sat | `foundation` (added so deload weeks still get a Saturday session, matching every recovery week in the real source plans) | Foundation |
 | Sun | `long_short` (moved to `--long-run-day` if set) | Endurance, Long Run, Foundation |
 
+**Race week — `_WEEK_SLOTS_RACE`** (the final week of the plan; race is on
+the weekend so the long run is dropped entirely):
+
+| Day | Role | Preferred workout types |
+|-----|------|-------------------------|
+| Tue | `quality` | (same as normal quality) |
+| Wed | `foundation` | Foundation |
+| Thu | `foundation` | Foundation |
+| Fri | `quality` | (same as normal quality) |
+| Sat | `foundation` | Foundation |
+
 **How a specific workout is chosen for a slot** (`_select_week_workouts`):
 1. Take the role's preferred-type list above and filter to only the types
    that actually have entries in `workout_library` for this athlete's data
@@ -119,14 +133,26 @@ rationale comments directly above `_WEEK_SLOTS_NORMAL` in `plan_engine.py`.
    persists across the WHOLE plan (all weeks, not reset each week) — so a
    role's first pick this week becomes its second-choice fallback next week,
    etc. This gives real week-to-week variety instead of always defaulting to
-   whichever type happens to be first in the priority list.
+   whichever type happens to be first in the priority list. Long/long_short
+   roles skip rotation (their variety comes from different durations each week).
 3. Within the chosen type, pick the workout whose duration is closest to a
-   role-specific target (e.g. quality ≈ 14% of weekly target hours, long run
-   ≈ 35%, capped by `--max-long-run`), excluding any workout already used
-   earlier in the SAME week (`used_uids`).
-4. If no candidate exists for any type in the rotated list (empty library),
+   role-specific target derived from proportional budget allocation (see below),
+   excluding any workout already used by a quality slot earlier in the SAME
+   week. Foundation/recovery/long slots allow repeats, matching real source plans.
+4. In recovery weeks, candidates above the target duration receive an extra
+   penalty to prevent overshooting the reduced weekly budget.
+5. If no candidate exists for any type in the rotated list (empty library),
    fall back to a synthetic `placeholder:{role}` uid so the schedule can
    still be inspected/matched later.
+
+**Budget allocation per slot:**
+- The week's total budget (`target_hours × 60 min`) is distributed proportionally.
+- Long run gets a progressive share: 25% in week 1, ramping to 35% at peak.
+- Remaining budget is split by weighted slots: quality gets ~2× the share of
+  foundation (1.2× in recovery weeks to keep intensity sessions shorter);
+  recovery slots get 0.6×.
+- There is no post-hoc weekly cap — the per-slot allocation inherently
+  distributes the budget, and closest-match selection lands near the target.
 
 Other modifiers applied on top of the base template (`_build_week_slots`):
 - `--long-run-day` swaps the `long`/`long_short` slot onto the requested day.
@@ -165,6 +191,19 @@ What this does in the background:
 - Extracts metadata such as workout name, inferred type, intensity, and any available duration/TSS.
 - Generates a stable `workout_uid` and upserts into `plan_gen.workout_library`.
 - Upsert means existing rows are updated if the same `workout_uid` appears again.
+
+Import workouts from Intervals.icu library (API):
+
+```bash
+python -m plan_generator.cli import-workouts-from-intervals --folder-id 897374
+```
+
+What this does in the background:
+- Fetches all library workouts from the Intervals.icu API using `INTERVALS_API_KEY` / `INTERVALS_ATHLETE_ID`.
+- Filters to the specified `--folder-id` (or `INTERVALS_WORKOUT_FOLDER_ID` env var).
+- Extracts duration from the workout document steps when available, or from `moving_time`.
+- Infers workout type, intensity, and purpose from the workout name.
+- Generates a stable `workout_uid` and upserts into `plan_gen.workout_library`.
 
 Show workout summary:
 
