@@ -4,6 +4,7 @@ import argparse
 import csv
 import io
 import json
+import os
 import re
 import zipfile
 from datetime import UTC, date, datetime, timedelta
@@ -983,9 +984,15 @@ def _cmd_export_intervals_mapping_template(args: argparse.Namespace) -> None:
             else:
                 print(f"AUTO-MATCH: fetched {len(remote_workouts)} workouts from Intervals.icu library")
                 folder_id = getattr(args, "folder_id", None)
+                if folder_id is None:
+                    folder_id_env = os.getenv("INTERVALS_WORKOUT_FOLDER_ID")
+                    if folder_id_env:
+                        folder_id = int(folder_id_env)
                 if folder_id:
                     remote_workouts = [w for w in remote_workouts if str(w.get("folder_id")) == str(folder_id)]
                     print(f"AUTO-MATCH: restricted to folder_id={folder_id} ({len(remote_workouts)} workouts)")
+                else:
+                    print("WARNING: No --folder-id or INTERVALS_WORKOUT_FOLDER_ID set — matching against ALL folders")
                 lookup = _build_intervals_lookup(remote_workouts)
 
     with output_path.open("w", newline="", encoding="utf-8") as handle:

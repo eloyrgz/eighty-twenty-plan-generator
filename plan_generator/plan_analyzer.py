@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -110,9 +111,19 @@ def analyze_source_plan_json(
         if week_number is None:
             continue
 
+        # Derive day-of-week from start_date_local
+        day_name = ""
+        start_str = event.get("start_date_local", "")
+        if start_str:
+            try:
+                day_name = datetime.fromisoformat(start_str.replace("Z", "+00:00")).strftime("%a")
+            except ValueError:
+                pass
+
         parsed_weeks.setdefault(week_number, []).append(
             {
-                "day": event.get("start_date_local", "")[:10],
+                "day": start_str[:10],
+                "day_name": day_name,
                 "workout_id": event.get("plan_workout_id") or event.get("uid") or event.get("name") or "",
                 "workout_name": event.get("name") or "",
                 "duration_seconds": event.get("workout_doc", {}).get("duration") if isinstance(event.get("workout_doc"), dict) else None,
@@ -204,6 +215,12 @@ def _store_weekly_analysis(
                     wa.has_recovery,
                 ),
             )
+
+        # Store per-week workout slots for the hybrid plan engine.
+        # Each slot records the day, inferred role/type, workout name, and
+        # duration from the source plan so the engine can replicate the
+        # curated workout-type progressions when generating scaled plans.
+        _store_blueprint_week_slots(db, schema, plan_id, parsed_weeks)
 
     return {
         "status": "ok",
@@ -297,3 +314,105 @@ def _infer_phase(workout_types: set[str], is_recovery: bool = False) -> str:
     if "foundation" in type_str:
         return "Aerobic Base"
     return "Mixed"
+
+
+# ---------------------------------------------------------------------------
+# Blueprint week-slot extraction (hybrid engine support)
+# ---------------------------------------------------------------------------
+
+# Precise workout-type classification from workout names.
+# Reuses the same code-based patterns as workout_library.py so that the
+# workout type assigned to a slot here matches the type in the library.
+_SLOT_TYPE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\b(rre\d*|recovery)\b", re.I), "Recovery"),
+    (re.compile(r"\b(rf\d+|rf0\d+|foundation)\b", re.I), "Foundation"),
+    (re.compile(r"\b(er\d+|endurance)\b", re.I), "Endurance"),
+    (re.compile(r"\b(rd\d+|depletion)\b", re.I), "Depletion"),
+    (re.compile(r"\b(rl\d+|rlms|rlff\d*|rlsp\d*|rld\d+)\b", re.I), "Endurance"),
+    (re.compile(r"\b(rff\d+|fast\s*finish)\b", re.I), "Fast Finish"),
+    (re.compile(r"\b(rfr\d+|fartlek)\b", re.I), "Fartlek"),
+    (re.compile(r"\b(rpi\d*|progression\s*intervals)\b", re.I), "Progression Intervals"),
+    (re.compile(r"\b(rp\d+|progression)\b", re.I), "Progression"),
+    (re.compile(r"\b(rcv\d*|critical\s*velocity|cv)\b", re.I), "CV"),
+    (re.compile(r"\b(rci\d*|rcl\d*|cruise)\b", re.I), "Cruise"),
+    (re.compile(r"\b(rhr\d+|hill)\b", re.I), "Hills"),
+    (re.compile(r"\b(rt\d+|rta\d+|tempo)\b", re.I), "Tempo"),
+    (re.compile(r"\b(rss\d*|steady\s*state)\b", re.I), "Steady State"),
+    (re.compile(r"\b(rmp\d+|marathon\s*pace)\b", re.I), "Marathon Pace"),
+    (re.compile(r"\b(our\d*|over\s*/?\s*under|lir\d*|rli\d*|rmi\d*)\b", re.I), "Over-Under/LI"),
+    (re.compile(r"\b(rdi\d*|descending)\b", re.I), "Descending-Int"),
+    (re.compile(r"\b(rvi\d*|variable)\b", re.I), "Variable-Int"),
+    (re.compile(r"\b(ran\d+|r10k\d*|r5k\d*|ra\d+|rae\d+|rsp\d+|rsi\d*)\b", re.I), "Intervals"),
+]
+
+# Role classification: "quality" workouts are all types except Foundation,
+# Recovery, and the long-run types (Endurance / Long Run).
+_FOUNDATION_TYPES = {"Foundation", "Recovery"}
+_LONG_TYPES = {"Endurance", "Long Run", "Depletion"}
+
+
+def _classify_workout_type(name: str) -> str:
+    """Return the precise workout type for a workout name."""
+    for pattern, wtype in _SLOT_TYPE_PATTERNS:
+        if pattern.search(name):
+            return wtype
+    return "Unknown"
+
+
+def _classify_slot_role(workout_type: str, day_name: str) -> str:
+    """Assign a role to a slot based on its workout type and day."""
+    if workout_type in _FOUNDATION_TYPES:
+        return workout_type.lower()
+    if workout_type in _LONG_TYPES:
+        return "long"
+    # Everything else is a quality session
+    return "quality"
+
+
+def _store_blueprint_week_slots(
+    db: "PlanGeneratorDB",
+    schema: str,
+    blueprint_id: int,
+    parsed_weeks: dict[int, list[dict]],
+) -> None:
+    """
+    Extract and store per-week workout slots from the parsed source plan.
+    Each slot records the day, inferred role, workout type, name, and duration.
+    """
+    # Clean any existing slots for this blueprint (supports re-analysis)
+    db.execute(
+        f"DELETE FROM {schema}.blueprint_week_slots WHERE blueprint_id = %s",
+        (blueprint_id,),
+    )
+
+    for week_num in sorted(parsed_weeks.keys()):
+        for row in parsed_weeks[week_num]:
+            name = row.get("workout_name", "")
+            if not name:
+                continue
+
+            # Derive day_name: prefer explicit field, fall back to parsing date
+            day_name = row.get("day_name", "")
+            if not day_name and row.get("day"):
+                try:
+                    day_name = datetime.fromisoformat(row["day"]).strftime("%a")
+                except ValueError:
+                    continue
+            if not day_name:
+                continue
+
+            workout_type = _classify_workout_type(name)
+            role = _classify_slot_role(workout_type, day_name)
+            duration_sec = row.get("duration_seconds")
+            duration_min = float(duration_sec) / 60.0 if duration_sec else None
+
+            db.execute(
+                f"""
+                INSERT INTO {schema}.blueprint_week_slots
+                    (blueprint_id, week_number, day_name, slot_role, workout_type,
+                     workout_name, duration_minutes)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (blueprint_id, week_num, day_name, role, workout_type,
+                 name, duration_min),
+            )

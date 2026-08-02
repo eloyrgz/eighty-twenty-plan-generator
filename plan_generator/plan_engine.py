@@ -92,13 +92,12 @@ def generate_plan(
     # Load workout library
     library = _load_workout_library(db, schema)
 
-    # Tracks how many times each role has been assigned a workout so far,
-    # across ALL weeks. Used to rotate through the preferred workout types
-    # for a role (see _select_week_workouts) instead of always picking the
-    # first type in the preference list that happens to have library entries
-    # — without this, a role whose "ideal" first-choice types (e.g. "CV") are
-    # completely absent from the library will always fall through to the
-    # SAME next type (e.g. "Tempo") for every single week.
+    # Load the blueprint's per-week workout slots (hybrid engine).
+    # Falls back to the old fixed-template approach when no slots exist.
+    blueprint_slots = _load_blueprint_week_slots(db, schema, blueprint_id)
+    use_hybrid = bool(blueprint_slots)
+
+    # Legacy role_counters only needed for fallback (non-hybrid) path
     role_counters: dict[str, int] = {}
 
     # Create plan instance
@@ -115,6 +114,7 @@ def generate_plan(
             "unavailable_days": unavailable_days,
             "include_recovery": include_recovery,
             "current_ctl": current_ctl,
+            "engine": "hybrid" if use_hybrid else "legacy",
         },
     )
 
@@ -137,20 +137,38 @@ def generate_plan(
         # weekend) and keep only light Tue-Sat sessions.
         is_race_week = (week_num == total_weeks)
 
-        workouts = _select_week_workouts(
-            template=template,
-            library=library,
-            target_hours=target_h,
-            is_recovery=is_recovery,
-            max_long_run_h=max_long_run_h,
-            include_recovery=include_recovery,
-            preferred_long_run_day=preferred_long_run_day,
-            max_sessions=max_sessions,
-            unavailable_days=unavailable_days,
-            role_counters=role_counters,
-            week_progression=week_progression,
-            is_race_week=is_race_week,
-        )
+        # Source week number this generated week was resampled from
+        source_wk = template.get("week_number")
+
+        if use_hybrid and source_wk in blueprint_slots:
+            # Hybrid path: use the source plan's actual workout slots
+            workouts = _select_week_workouts_hybrid(
+                source_slots=blueprint_slots[source_wk],
+                library=library,
+                target_hours=target_h,
+                max_long_run_h=max_long_run_h,
+                include_recovery=include_recovery,
+                preferred_long_run_day=preferred_long_run_day,
+                max_sessions=max_sessions,
+                unavailable_days=unavailable_days,
+                is_race_week=is_race_week,
+            )
+        else:
+            # Fallback: legacy fixed-template approach
+            workouts = _select_week_workouts(
+                template=template,
+                library=library,
+                target_hours=target_h,
+                is_recovery=is_recovery,
+                max_long_run_h=max_long_run_h,
+                include_recovery=include_recovery,
+                preferred_long_run_day=preferred_long_run_day,
+                max_sessions=max_sessions,
+                unavailable_days=unavailable_days,
+                role_counters=role_counters,
+                week_progression=week_progression,
+                is_race_week=is_race_week,
+            )
 
         for day_name, workout_uid, notes in workouts:
             db.execute(
@@ -320,6 +338,42 @@ def _load_workout_library(db: "PlanGeneratorDB", schema: str) -> dict[str, dict]
     }
 
 
+def _load_blueprint_week_slots(
+    db: "PlanGeneratorDB", schema: str, blueprint_id: int,
+) -> dict[int, list[dict]]:
+    """
+    Load per-week workout slots from blueprint_week_slots.
+    Returns {week_number: [{"day_name", "slot_role", "workout_type",
+    "workout_name", "duration_minutes"}, ...]}.
+    Returns empty dict if the table doesn't exist or has no rows.
+    """
+    try:
+        rows = db.fetchall(
+            f"""
+            SELECT week_number, day_name, slot_role, workout_type,
+                   workout_name, duration_minutes
+            FROM {schema}.blueprint_week_slots
+            WHERE blueprint_id = %s
+            ORDER BY week_number, id
+            """,
+            (blueprint_id,),
+        )
+    except Exception:
+        # Table may not exist yet (pre-migration)
+        return {}
+
+    result: dict[int, list[dict]] = {}
+    for r in rows:
+        result.setdefault(r[0], []).append({
+            "day_name": r[1],
+            "slot_role": r[2],
+            "workout_type": r[3],
+            "workout_name": r[4],
+            "duration_minutes": float(r[5]) if r[5] else None,
+        })
+    return result
+
+
 def _create_instance(
     db: "PlanGeneratorDB",
     schema: str,
@@ -420,6 +474,59 @@ _ROLE_TYPE_PREFS: dict[str, list[str]] = {
     "recovery":      ["Recovery"],
 }
 
+# Maximum quality session duration in minutes. Source plans (data/level1.json)
+# keep quality sessions at 35-55 min across all 18 weeks; weekly volume growth
+# comes from longer foundation and endurance runs, producing the smooth,
+# repeating load pattern visible on the fitness chart. Without this cap the
+# quality_target_min formula scales linearly with weekly hours, reaching
+# 80-100+ min in peak weeks and selecting outlier workouts (e.g. 117-min
+# Marathon Pace) that spike training load and break the pattern.
+_QUALITY_MAX_MIN = 65.0
+
+# Maximum acceptable deviation (minutes) between a candidate workout's
+# duration and the role's target duration for quality slots. When the best
+# candidate for a workout type deviates by more than this, that type is
+# skipped in favor of the next type in the rotation. This prevents:
+#   - short outliers (Descending-Int at 44 min when target is 65 min)
+#   - long outliers (Marathon Pace at 117 min when target is 65 min)
+# Both create spikes/dips in the training load that break the smooth
+# progressive pattern of the source plans.
+_QUALITY_DURATION_TOLERANCE = 15.0
+
+# Quality duration cap for race week. The final week should be very light
+# to keep legs fresh; source plans use ~30-35 min quality sessions.
+_QUALITY_RACE_WEEK_MAX_MIN = 40.0
+
+# Phase-aware quality type preferences.
+# Source plans (L1) use lower-intensity quality types in early/base weeks and
+# progressively introduce harder types. This produces the stable, repetitive
+# load pattern visible in L1's fitness chart, instead of cycling through all
+# 15 types blindly (which creates chaotic load spikes when a high-intensity
+# type like Marathon Pace or Over-Under lands in a base week).
+#
+# week_progression: 0.0 (first week) → 1.0 (last week)
+#   base   (0.0–0.35): Fast Finish, Fartlek, Progression, Hills
+#   build  (0.35–0.75): + Tempo, CV, Steady State, Descending-Int
+#   peak   (0.75–1.0):  + Marathon Pace, Over-Under/LI, Progression Intervals, Variable-Int
+_QUALITY_PHASE_PREFS: list[tuple[float, list[str]]] = [
+    (0.0,  ["Fast Finish", "Fartlek", "Progression", "Hills"]),
+    (0.35, ["Fast Finish", "Fartlek", "Progression", "Hills",
+            "Tempo", "CV", "Steady State", "Descending-Int", "Cruise"]),
+    (0.75, ["Fast Finish", "Fartlek", "Progression", "Hills",
+            "Tempo", "CV", "Steady State", "Descending-Int", "Cruise",
+            "Marathon Pace", "Over-Under/LI", "Progression Intervals",
+            "Variable-Int", "Threshold", "Intervals"]),
+]
+
+
+def _quality_prefs_for_progression(week_progression: float) -> list[str]:
+    """Return the quality type preference list appropriate for this plan phase."""
+    result = _QUALITY_PHASE_PREFS[0][1]  # base default
+    for threshold, prefs in _QUALITY_PHASE_PREFS:
+        if week_progression >= threshold:
+            result = prefs
+    return result
+
 # Synthetic uids used when the library is empty (fallback to role labels)
 _FALLBACK_UID = "placeholder:{role}"
 
@@ -441,6 +548,171 @@ _RUNNING_LONG_KM_CODE = re.compile(r"\b(rl\d+|rlms|rlff\d*|rlsp\d*|rld\d+)\b", r
 def _is_running_long_km_workout(name: str | None) -> bool:
     return bool(name and _RUNNING_LONG_KM_CODE.search(name))
 
+
+# ---------------------------------------------------------------------------
+# Hybrid workout selection — uses source plan's curated slots
+# ---------------------------------------------------------------------------
+
+def _select_week_workouts_hybrid(
+    source_slots: list[dict],
+    library: dict[str, dict],
+    target_hours: float,
+    max_long_run_h: float,
+    include_recovery: bool,
+    preferred_long_run_day: str,
+    max_sessions: int | None,
+    unavailable_days: list[str] | None,
+    is_race_week: bool = False,
+) -> list[tuple[str, str, str]]:
+    """
+    Hybrid workout selection: uses the source plan's actual per-week slots
+    (day → workout type) instead of a fixed template, then matches each slot
+    to a library workout of the same type with the closest duration to the
+    scaled target.
+
+    The source slots already encode the curated type progression from the
+    hand-authored 8020 plan — we just need to scale durations to the athlete's
+    target hours and find matching library workouts.
+    """
+    unavailable = {_normalize_day(d) for d in (unavailable_days or [])}
+
+    # Apply athlete constraints: filter unavailable days, recovery preference
+    slots = []
+    for s in source_slots:
+        day = s["day_name"]
+        role = s["slot_role"]
+
+        # Skip unavailable days
+        if day in unavailable:
+            continue
+
+        # Skip recovery slots if not included
+        if role == "recovery" and not include_recovery:
+            continue
+
+        # Race week: drop long runs (race is on the weekend)
+        if is_race_week and role == "long":
+            continue
+
+        slots.append(s)
+
+    # Handle preferred long run day: if the source plan's long run is on a
+    # different day, swap the long slot with whatever is on the preferred day.
+    long_slot_idx = next(
+        (i for i, s in enumerate(slots) if s["slot_role"] == "long"), None
+    )
+    if long_slot_idx is not None:
+        preferred = _normalize_day(preferred_long_run_day)
+        if slots[long_slot_idx]["day_name"] != preferred:
+            pref_idx = next(
+                (i for i, s in enumerate(slots) if s["day_name"] == preferred), None
+            )
+            if pref_idx is not None:
+                # Swap day assignments, keep workout types
+                slots[long_slot_idx]["day_name"], slots[pref_idx]["day_name"] = (
+                    slots[pref_idx]["day_name"], slots[long_slot_idx]["day_name"]
+                )
+
+    # Apply max sessions cap: drop lowest-priority slots (foundation first)
+    if max_sessions is not None and len(slots) > max_sessions:
+        max_sessions = max(1, max_sessions)
+        # Sort by priority: long > quality > foundation > recovery (drop lowest first)
+        _ROLE_PRIORITY = {"long": 4, "quality": 3, "foundation": 1, "recovery": 0}
+        slots.sort(key=lambda s: _ROLE_PRIORITY.get(s["slot_role"], 2), reverse=True)
+        slots = slots[:max_sessions]
+
+    # Compute duration scaling.
+    # The source plan has a native total duration for this week; the athlete's
+    # target_hours may differ. Scale each slot's duration proportionally.
+    source_total_min = sum(s.get("duration_minutes") or 0 for s in slots)
+    target_total_min = target_hours * 60
+
+    if source_total_min > 0:
+        duration_ratio = target_total_min / source_total_min
+    else:
+        duration_ratio = 1.0
+
+    # Cap long run duration
+    max_long_min = max_long_run_h * 60
+
+    # Build library lookup by type
+    by_type: dict[str, list[dict]] = {}
+    for w in library.values():
+        t = w.get("type") or "Unknown"
+        by_type.setdefault(t, []).append(w)
+
+    result: list[tuple[str, str, str]] = []
+    used_uids: set[str] = set()
+
+    for slot in slots:
+        day_name = slot["day_name"]
+        role = slot["slot_role"]
+        workout_type = slot["workout_type"]
+        source_dur = slot.get("duration_minutes") or 0
+        source_name = slot.get("workout_name") or ""
+
+        # Scale the source duration to the athlete's target volume
+        target_dur = source_dur * duration_ratio
+        if role == "long":
+            target_dur = min(target_dur, max_long_min)
+        target_dur = max(target_dur, 15.0)  # minimum 15 min
+
+        # Find best matching library workout of the same type
+        candidates = [
+            w for w in by_type.get(workout_type, [])
+            if w["uid"] not in used_uids
+        ]
+
+        # For long day "Endurance" type, deprioritize km-based RL workouts
+        prefer_endurance_run = role == "long" and workout_type == "Endurance"
+
+        uid = None
+        notes = ""
+
+        if candidates:
+            def dist(w: dict) -> float:
+                d = w.get("duration_min") or target_dur
+                penalty = 100000.0 if (
+                    prefer_endurance_run and _is_running_long_km_workout(w.get("name"))
+                ) else 0.0
+                return penalty + abs(d - target_dur)
+
+            candidates.sort(key=dist)
+            chosen = candidates[0]
+            uid = chosen["uid"]
+            used_uids.add(uid)
+            notes = f"{role}:{workout_type}"
+
+        if uid is None:
+            # Fallback: try to find any workout of a compatible type
+            fallback_types = _ROLE_TYPE_PREFS.get(role, [workout_type])
+            for ft in fallback_types:
+                if ft == workout_type:
+                    continue
+                fb_candidates = [
+                    w for w in by_type.get(ft, [])
+                    if w["uid"] not in used_uids
+                ]
+                if fb_candidates:
+                    fb_candidates.sort(key=lambda w: abs((w.get("duration_min") or target_dur) - target_dur))
+                    chosen = fb_candidates[0]
+                    uid = chosen["uid"]
+                    used_uids.add(uid)
+                    notes = f"{role}:{ft}(fallback from {workout_type})"
+                    break
+
+        if uid is None:
+            uid = _FALLBACK_UID.format(role=role)
+            notes = f"placeholder:{role}:{workout_type}"
+
+        result.append((day_name, uid, notes))
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Legacy workout selection — fixed template approach (fallback)
+# ---------------------------------------------------------------------------
 
 def _select_week_workouts(
     template: dict,
@@ -515,6 +787,14 @@ def _select_week_workouts(
     # but in recovery weeks they get equal share (1×) to keep intensity
     # sessions shorter — matching source plans where recovery-week quality
     # sessions are noticeably shorter than normal-week ones.
+    #
+    # IMPORTANT: quality_target_min is capped at _QUALITY_MAX_MIN to match
+    # real 8020 source plans where quality sessions stay 35-55 min throughout
+    # and weekly volume increases come from longer foundation/endurance runs,
+    # NOT longer quality sessions. Without this cap, high-volume weeks push
+    # quality targets to 80-100+ min, causing outlier workouts (e.g. 117min
+    # Marathon Pace) that spike training load and produce chaotic fitness
+    # curves instead of the smooth progressive pattern of the source plans.
     quality_weight = 1.2 if is_recovery else 2.0
     weighted_slots = num_quality * quality_weight + num_foundation * 1.0 + num_recovery_slots * 0.6
     if weighted_slots > 0:
@@ -526,6 +806,27 @@ def _select_week_workouts(
         quality_target_min = max(35.0, budget_min * 0.14)
         foundation_target_min = max(35.0, budget_min * 0.11)
         recovery_target_min = max(20.0, budget_min * 0.08)
+
+    # Cap quality duration and redistribute excess to foundation/long runs.
+    # Source plans (L1) keep quality sessions at 35-55min; volume grows via
+    # foundation and long runs, keeping the within-week load ratio stable.
+    if quality_target_min > _QUALITY_MAX_MIN:
+        excess_per_slot = quality_target_min - _QUALITY_MAX_MIN
+        total_excess = excess_per_slot * num_quality
+        quality_target_min = _QUALITY_MAX_MIN
+        # Redistribute excess: 60% to long run, 40% to foundation slots
+        redistributable_foundation = num_foundation + num_recovery_slots * 0.6
+        if num_long and redistributable_foundation:
+            long_run_target_min += total_excess * 0.6 / num_long
+            foundation_target_min += total_excess * 0.4 / redistributable_foundation
+        elif num_long:
+            long_run_target_min += total_excess / num_long
+        elif redistributable_foundation:
+            foundation_target_min += total_excess / redistributable_foundation
+
+    # Race week: override quality duration to a short taper-friendly cap.
+    if is_race_week and quality_target_min > _QUALITY_RACE_WEEK_MAX_MIN:
+        quality_target_min = _QUALITY_RACE_WEEK_MAX_MIN
 
     def role_target_minutes(role_name: str) -> float:
         if role_name == "long":
@@ -542,7 +843,11 @@ def _select_week_workouts(
     used_uids_quality: set[str] = set()  # Only prevent repeats for quality slots
 
     for day_name, role in slots:
-        prefs = _ROLE_TYPE_PREFS.get(role, ["Foundation"])
+        # Use phase-aware quality preferences instead of the static list
+        if role == "quality":
+            prefs = _quality_prefs_for_progression(week_progression)
+        else:
+            prefs = _ROLE_TYPE_PREFS.get(role, ["Foundation"])
         uid = None
         notes = ""
 
@@ -600,6 +905,14 @@ def _select_week_workouts(
 
             if candidates:
                 chosen = candidates[0]
+                best_dur = chosen.get("duration_min") or target_min
+                # Skip this workout type if the best candidate deviates too
+                # much from the target — prevents short outliers (e.g.
+                # Descending-Int 44 min vs target 65 min) and long outliers
+                # (e.g. Marathon Pace 117 min vs target 40 min) that spike
+                # the training load chart.
+                if role == "quality" and abs(best_dur - target_min) > _QUALITY_DURATION_TOLERANCE:
+                    continue
                 uid = chosen["uid"]
                 if role == "quality":
                     used_uids_quality.add(uid)
@@ -815,7 +1128,8 @@ def _build_week_slots(
 _NAME_TYPE_RULES: list[tuple[str, str]] = [
     (r"\b(rre|recovery)\b", "Recovery"),
     (r"\b(rf\d|rf0|rf2|foundation)\b", "Foundation"),
-    (r"\b(er\d|endurance|long\s*run|depletion)\b", "Endurance"),
+    (r"\b(rd\d|depletion)\b", "Depletion"),
+    (r"\b(er\d|endurance|long\s*run)\b", "Endurance"),
     (r"\b(rff|fast\s*finish)\b", "Fast Finish"),
     (r"\b(rfr|fartlek)\b", "Fartlek"),
     (r"\b(rpi|progression\s*intervals)\b", "Progression Intervals"),

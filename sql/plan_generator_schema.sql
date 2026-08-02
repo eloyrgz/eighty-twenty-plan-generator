@@ -39,6 +39,26 @@ CREATE TABLE IF NOT EXISTS {schema}.weekly_templates (
     UNIQUE (blueprint_id, week_number)
 );
 
+-- Per-blueprint-week workout slots extracted from the source plan JSON.
+-- Each row is one workout assigned to a specific day in a specific week.
+-- The plan engine uses these slots (instead of a fixed Mon-Sun template)
+-- to preserve the curated workout-type progressions from the source plan
+-- when generating scaled/compressed plans.
+CREATE TABLE IF NOT EXISTS {schema}.blueprint_week_slots (
+    id BIGSERIAL PRIMARY KEY,
+    blueprint_id BIGINT NOT NULL REFERENCES {schema}.plan_blueprints(id) ON DELETE CASCADE,
+    week_number INTEGER NOT NULL,
+    day_name TEXT NOT NULL,           -- Mon, Tue, Wed, Thu, Fri, Sat, Sun
+    slot_role TEXT NOT NULL,          -- quality, foundation, long, recovery
+    workout_type TEXT NOT NULL,       -- CV, Foundation, Endurance, Fartlek, etc.
+    workout_name TEXT,                -- original workout name from source plan
+    duration_minutes NUMERIC(8,2),   -- original duration from source plan
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_{schema}_bws_blueprint_week
+    ON {schema}.blueprint_week_slots(blueprint_id, week_number);
+
 CREATE TABLE IF NOT EXISTS {schema}.plan_instances (
     id BIGSERIAL PRIMARY KEY,
     athlete_label TEXT,

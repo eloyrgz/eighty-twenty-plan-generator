@@ -31,7 +31,9 @@ PLAN_GEN_SCHEMA=plan_gen
 INTERVALS_API_KEY=your_api_key_here
 INTERVALS_ATHLETE_ID=i12345
 
-# Optional: default Intervals.icu workout library folder to import from
+# Intervals.icu workout library folder to import from / match against.
+# IMPORTANT: Without this, auto-match may pick workouts from wrong folders
+# (e.g. W/watts-based instead of HR-based versions with the same code).
 INTERVALS_WORKOUT_FOLDER_ID=897374
 ```
 
@@ -80,6 +82,45 @@ python -m plan_generator.cli generate-plan --blueprint 4 --label "Eloy 2027 Ultr
 ```
 
 #### Weekly day-role template and workout-type selection
+
+The plan engine supports two modes, selected automatically based on whether
+the blueprint has per-week slot data stored (populated during `analyze-plan`):
+
+##### Hybrid Engine (preferred — requires re-analysis of source plan)
+
+When `blueprint_week_slots` exist for the chosen blueprint, the engine uses the
+**source plan's actual per-week workout assignments** instead of a fixed template.
+This preserves the hand-curated workout-type progressions from the original 8020
+plan (e.g. "week 5 Tue = Tempo, Fri = Descending-Int, Sun = Endurance Run").
+
+**How it works:**
+1. `_scale_weeks` resamples the blueprint's native weeks to `available_weeks`
+   (same nearest-neighbour logic as before — preserves first week + last 2 taper weeks).
+2. For each generated week, the engine looks up the **source week's actual slots**
+   (day → workout type + duration) from `blueprint_week_slots`.
+3. Duration scaling: `ratio = target_week_minutes / source_week_minutes`. Each
+   slot's source duration is multiplied by this ratio.
+4. Library matching: finds the workout of the **same type** with the closest
+   duration to the scaled target from `workout_library`.
+5. Athlete constraints (unavailable days, max sessions, preferred long-run day,
+   include_recovery) are applied as filters/swaps on the source slots.
+
+**Benefits over the legacy engine:**
+- Workout types per day match the curated source plan exactly (no rotation artifacts).
+- Progressive intensity comes from the source plan's built-in week-over-week
+  type progression, not from algorithmic phase gates.
+- Depletion runs, race-week patterns, and recovery-week quality sessions appear
+  only where the source plan intended them.
+
+**To enable:** Re-analyze the source plan JSON after `init-db`:
+```bash
+python -m plan_generator.cli analyze-plan --plan data/level1.json --name "L1-Ultra50K"
+```
+
+##### Legacy Engine (fallback — fixed template)
+
+When no `blueprint_week_slots` exist (older blueprints or pre-analysis state),
+the engine falls back to the fixed day→role template approach described below.
 
 Each generated week is built from a fixed day -> role template (`plan_engine.py`,
 `_WEEK_SLOTS_NORMAL` / `_WEEK_SLOTS_RECOVERY`), then each role is mapped to a
