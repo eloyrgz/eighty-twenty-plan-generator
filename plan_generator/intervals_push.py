@@ -218,7 +218,7 @@ def build_workout_event(
         "name": (remote.get("name") if remote else None) or workout_name or f"{workout_type} workout",
         "description": normalize_description_repeats(raw_description),
         "moving_time": (remote.get("moving_time") if remote else None) or int((duration_minutes or 60) * 60),
-        "external_id": f"plan_{instance_id}_w{week_num}_{day_name}_{workout_uid}",
+        "external_id": f"plan-{instance_id}-{workout_uid}-w{week_num}-{day_name}",
     }
     if remote and remote.get("workout_doc"):
         event["workout_doc"] = normalize_workout_doc(remote["workout_doc"])
@@ -320,7 +320,7 @@ def build_note_event(
         "name": title,
         "description": note_text,
         "for_week": True,
-        "external_id": f"plan_{instance_id}_note_w{week_num}",
+        "external_id": f"plan-{instance_id}-note-w{week_num}",
     }
 
 
