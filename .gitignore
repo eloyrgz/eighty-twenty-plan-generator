@@ -4,3 +4,4 @@ __pycache__/
 .env
 exports/
 data/workouts_from_levels.zip
+docs/bearer_token.txt
